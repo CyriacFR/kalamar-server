@@ -181,6 +181,7 @@ at each start, and when an event `meta.changed` arrives ([events.md](events.md))
 | `queues` | with `queues` | `count` (number of queues; the list is `GET /v1/queues`) and `penalties` ([penalty declaration](#penalties)) |
 | `moderation` | with `moderation` | `report_categories`: array of `{"id", "label"}` |
 | `matches` (1.1.10) | no | `{"free_after_report": true}`: a participant whose terminal report is in is free of a match that waits for the others' reports ([Lifecycle](#lifecycle)). Absent: a participant is held until the decision |
+| `game` (1.1.15) | no | `{"version": "12.0.1"}`: the one game version every player of this server must run ([One game version](#one-game-version-1115)). Absent: any version |
 
 ### Rules block
 
@@ -431,7 +432,8 @@ an opaque string; `can_select_stage` says whether the game can be told a stage. 
 of the same game build (a version, a commit, a hash of the build's contents), or omits it; never a value made of
 local file sizes, times or paths (such a value tells one installation from every other and links accounts across
 servers). A server SHOULD
-neither store nor log it beyond what it uses it for; the reference server ignores it.
+neither store nor log it beyond what it uses it for; the reference server keeps only the game version it names
+(1.1.15, [below](#one-game-version-1115)), never `build` itself.
 1.1 adds members ([match-contract-2.md](match-contract-2.md#2-declaring-capabilities-put-v1megame-extended)); 1.1.7 adds
 `engine.spectator_seats` and `launcher.spectate`, which every participant of a match with spectators must declare
 ([spectators.md](spectators.md#2-declaring-the-capability)); 1.1.9 adds the optional `launcher.relay_rtt_ms`: an object
@@ -442,6 +444,30 @@ ignores ids it does not know, and MAY bound the values or ignore a declaration t
 ([relay.md](relay.md#41-several-relays-119)).
 A server that uses it evaluates eligibility from it (a queue whose pool needs a stage choice is `eligible: false`
 with a requirement explaining why).
+
+#### One game version (1.1.15)
+
+Players of two versions of the game may be unable to play together. A launcher MAY name the version of the game it
+runs in `build`, as one token `game/<X.Y.Z>` among tokens separated by single spaces (`kalamar/0.4.0
+runtime/0123456789ab game/12.0.1`): three numbers of 1 to 5 ASCII digits, without a leading zero. A token in any
+other form, two such tokens, or a `build` longer than 256 bytes names no version (`kalamar_protocol::build` reads it
+so). The version is the same for every copy of the game at that version, so it tells no installation apart.
+
+A server whose players must all run one version declares it in meta `game.version` and keeps, of `build`, only that
+version. It then refuses a player whose last declaration names another version, or none, wherever the player would
+take part in a new match, and names the item `game_version:<version>` (here `game_version:12.0.1`):
+
+| Where | Answer |
+|---|---|
+| `POST /v1/rooms`, `POST /v1/rooms/join` (a team or the stands), `POST /v1/rooms/{room_id}/start` (every member, players and spectators) | `409 incompatible_game`, `details.players[]` naming each such player with `missing: ["game_version:<version>"]` |
+| a place in the stands of a match or series ([spectators.md](spectators.md)) | the same; `GET /v1/spectate` lists the item in `missing`, with `why: "incompatible_game"` |
+| a queue | the requirement `game_version:<version>` (`met: false`, so `eligible: false`); `403 not_eligible` on a search, the requirement in `details.requirements` |
+| an activity action that enters it (the reference server: `register`, `find`) | `403 not_eligible`, the same requirement in `details.requirements` |
+
+It never pairs such a player: a search, or a place in an activity's waiting line, whose player declares another
+version since it began ends or is skipped (the reference server ends the ticket with `reason: "cancelled"`). A match
+or series already under way goes on. A launcher that does not know the item shows it as text, as any unknown
+`missing` item; one that knows it says that the server plays that version of the game.
 
 ### `GET /v1/state` — *auth*
 
@@ -634,18 +660,18 @@ takes `{"team": "spectator"}`, and the start counts players only ([spectators.md
 
 | Endpoint | Body | Answer | Errors |
 |---|---|---|---|
-| `POST /v1/rooms` | `{"options": {...}}` | `201` Room (the caller is owner, in team alpha, not ready) | `409 already_in_room`, `409 in_match`, `422 validation_failed` |
+| `POST /v1/rooms` | `{"options": {...}}` | `201` Room (the caller is owner, in team alpha, not ready) | `409 already_in_room`, `409 in_match`, `422 validation_failed`, 1.1.15 `409 incompatible_game` ([one game version](#one-game-version-1115)) |
 | `GET /v1/rooms/current` | — | `{"room": Room or null}` | |
 | `GET /v1/rooms/{room_id}` | — | `200` Room (members only) | `404 not_found` |
 | `PATCH /v1/rooms/{room_id}` | `{"options": {...}}` (only the keys to change; `"password": null` removes it) | `200` Room; every member's `ready` becomes `false` | `403 not_owner`, `409 room_state`, `422 validation_failed` (also when the new `teams` cannot hold the current members) |
-| `POST /v1/rooms/join` | `{"code": "7kq2mx", "password": "..."}` | `200` Room; the player is put in the team with fewer players (alpha on a tie) that has room | `404 not_found`, `403 wrong_password`, `409 room_full`, `409 room_state`, `409 already_in_room`, `403 kicked`, `429 rate_limited` |
+| `POST /v1/rooms/join` | `{"code": "7kq2mx", "password": "..."}` | `200` Room; the player is put in the team with fewer players (alpha on a tie) that has room | `404 not_found`, `403 wrong_password`, `409 room_full`, `409 room_state`, `409 already_in_room`, `403 kicked`, `429 rate_limited`, 1.1.15 `409 incompatible_game` ([one game version](#one-game-version-1115)) |
 | `POST /v1/rooms/{room_id}/leave` | — | `204` | `404 not_found` |
 | `POST /v1/rooms/{room_id}/invites` | `{"user_id": "u_b"}` | `204`; the invitee gets `room.invite` and may join without the password for 10 minutes | `403 blocked`, `403 not_friends` (a server MAY require it), `404 not_found` |
 | `POST /v1/rooms/{room_id}/kick` | `{"user_id": "u_b"}` | `200` Room | `403 not_owner`, `404 not_found` |
 | `POST /v1/rooms/{room_id}/owner` | `{"user_id": "u_b"}` | `200` Room | `403 not_owner`, `404 not_found` |
 | `PUT /v1/rooms/{room_id}/members/{user_id}` | `{"team": "bravo"}` | `200` Room; the moved player's `ready` becomes `false` | `403 not_owner` (others than oneself), `409 team_full`, `409 room_state` |
 | `POST /v1/rooms/{room_id}/ready` | `{"ready": true}` | `200` Room | `409 room_state` |
-| `POST /v1/rooms/{room_id}/start` | — | `201` [Match](#match-object) in state `ready` | `403 not_owner`, `409 not_ready` (someone is not ready; the owner counts as ready when starting), `409 not_enough_players` (fewer than `min_players`, or a team empty), `409 room_state`, `409 incompatible_game` (a member's game cannot run the rules; 1.1.7: or play with spectators), 1.1.7 `409 spectators_refused`, 1.1.13 `503 relay_capacity` (every relay is full: nothing changed, start again later) |
+| `POST /v1/rooms/{room_id}/start` | — | `201` [Match](#match-object) in state `ready` | `403 not_owner`, `409 not_ready` (someone is not ready; the owner counts as ready when starting), `409 not_enough_players` (fewer than `min_players`, or a team empty), `409 room_state`, `409 incompatible_game` (a member's game cannot run the rules; 1.1.7: or play with spectators; 1.1.15: or is not the server's [game version](#one-game-version-1115)), 1.1.7 `409 spectators_refused`, 1.1.13 `503 relay_capacity` (every relay is full: nothing changed, start again later) |
 
 Rules: when the owner leaves, ownership passes to the longest-present member; an empty room closes. A kicked player
 cannot rejoin the same room (`403 kicked`). While `in_match`, members may leave the room (it does not affect the
@@ -699,7 +725,7 @@ and opening hours. A launcher lists them exactly as given, in `order`.
 | `availability` | `open` now or not, and `windows`: upcoming opening windows `[{"starts_at", "ends_at"}]` (empty when always open); `season` (optional) the season id the queue belongs to |
 | `estimated_wait_s` | the server's estimate, or `null` |
 | `searching` | players currently searching, or `null` when the server does not tell |
-| `requirements` | entry conditions evaluated by the server **for the caller**: `id`, `label` (shown as a checklist), `met` |
+| `requirements` | entry conditions evaluated by the server **for the caller**: `id`, `label` (shown as a checklist), `met`; 1.1.15: `game_version:<version>` on a server that plays [one game version](#one-game-version-1115) |
 | `eligible` | the caller may join now (open, every requirement met, no cooldown) |
 | `draft` | 1.1.6, optional: the draft of the queue's matches (`id`, `label`, `summary`, `required`, `turn_s`, `pool`), or `null` ([draft.md](draft.md#2-declarations)); a required draft adds the requirement `draft` |
 | `spectators` | 1.1.7, optional: places in the stands of the queue's matches (`seats`, `who`, `label`, `wait_s`), or `null` ([spectators.md](spectators.md#32-queues-activities-series)) |
@@ -1481,6 +1507,7 @@ Every addition is optional for servers (gated by `features`) and ignorable by 1.
 | results (1.1.12) | no new member: steps 5, 6 and 8 tightened (an error never supports a result, a duel's record never explains the other player's error, a match is rated only when each team confirmed the record or a referee did), the table of what one participant can do alone | [above](#result-decision), [security-model.md](../security-model.md) |
 | relays (1.1.13) | error `503 relay_capacity` with `retry_after_s`; engine errors `relay-full`, `relay-room-full`, `relay-source-limit`, `relay-source-full` | [relay.md](relay.md#43-relays-that-announce-their-load-1113) |
 | ratings (1.1.14) | match `participants[].rating` in the participant view: each player's rating, tier and leaderboard position on the match's ladder | [above](#participant-ratings-1114) |
+| core (1.1.15) | meta `game.version`; the `build` token `game/<X.Y.Z>` of `PUT /v1/me/game`; the `missing` item and queue requirement `game_version:<version>`; `409 incompatible_game` on room creation and join | [above](#one-game-version-1115) |
 
 Additive members: match `series` and `game.keep_open` / `game.continue_from` / contract 2 `game`; match rules
 `loadout`; `origin.kind = "activity"` with `activity_id`; match state `under_review`; result policy `decider` and

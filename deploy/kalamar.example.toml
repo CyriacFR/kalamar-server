@@ -44,6 +44,17 @@ population = true             # protocol 1.1.4: GET /v1/population, public count
 draft = true                  # protocol 1.1.6: stage (and mode) draft between "match found" and the launch ([[drafts]])
 spectators = true             # protocol 1.1.7: places in the stands for spectators ([spectators], rooms, queues, activities)
 
+# Protocol 1.1.15: the one game version this server plays, for when the game moves to a new version and players of
+# two versions cannot play together. A launcher names its game's version in the `build` it declares (a token
+# `game/<X.Y.Z>`; only that version is kept, never the rest). With a version set, a player whose launcher declares
+# another one, or none, cannot create or join a room, start one, search a queue, enter an activity or take a place in
+# the stands: the refusal names `game_version:<version>` as what the game lacks, and a queue shows it as an unmet
+# requirement. Such a player is never paired: a search whose player changes version ends. Unset (the default): any
+# version plays with any other, as before 1.1.15. `admin reload` applies a change; a running match or series goes on.
+# A program older than protocol 1.1.15 refuses this section: install the new one first.
+# [game]
+# version = "12.0.1"          # three numbers, as the launcher's `game/` token writes them
+
 [auth.guest]                  # an account with only a display name (lives in the launcher's tokens)
 enabled = true
 # ranked = false              # guest accounts stay out of rated queues and tournaments (default true: they may play

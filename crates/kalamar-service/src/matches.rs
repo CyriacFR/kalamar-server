@@ -104,6 +104,31 @@ pub fn relay_capacity(core: &mut Core) -> ApiError {
     )
 }
 
+/// 1.1.15 (`[game] version`): every one of `users` declared the game version this server plays, else the
+/// `409 incompatible_game` naming each one whose declaration names another version or none (`missing:
+/// ["game_version:<version>"]`, which launchers that do not know the item show as it is). Nothing is read without
+/// the setting.
+pub fn check_game_version<'a>(core: &Core, users: impl IntoIterator<Item = &'a str>) -> ApiResult<()> {
+    let Some(v) = core.cfg.game.version.as_deref() else {
+        return Ok(());
+    };
+    let players: Vec<Value> = users
+        .into_iter()
+        .filter_map(|u| crate::api::account::version_missing(core, u).map(|m| json!({"user_id": u, "missing": [m]})))
+        .collect();
+    if players.is_empty() {
+        return Ok(());
+    }
+    Err(
+        ApiError::conflict("incompatible_game", format!("this server plays game version {v} only"))
+            .text(
+                &format!("This server plays version {v} of the game only: every player needs it."),
+                &format!("Ce serveur ne joue qu'avec la version {v} du jeu : chaque joueur en a besoin."),
+            )
+            .details(json!({"players": players})),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Creates a match from a room start (`pending_accept = false`: state `ready`) or matchmaking (`pending_accept`).
 pub fn create_match(

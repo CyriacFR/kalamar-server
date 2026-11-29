@@ -97,6 +97,10 @@ pub async fn meta(State(st): State<AppState>) -> Json<Value> {
         // 1.1.10: a player whose terminal report is in is free of a match that waits for the others' reports.
         "matches": {"free_after_report": true},
     });
+    // 1.1.15: the one game version this server plays (`[game] version`); absent: any.
+    if let Some(v) = &c.game.version {
+        m["game"] = json!({"version": v});
+    }
     if f.rooms {
         m["rooms"] = crate::api::rooms::declaration(c);
     }

@@ -494,6 +494,8 @@ pub async fn create(
     if in_active_match(&core, &a.user) {
         return Err(ApiError::conflict("in_match", "you are in a match"));
     }
+    // 1.1.15: a room of this server plays its game version only; the player hears it now rather than at the start.
+    crate::matches::check_game_version(&core, [a.user.as_str()])?;
     if core.live.rooms.len() >= core.cfg.limits.max_rooms {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -682,6 +684,8 @@ pub async fn join(State(st): State<AppState>, a: Authed, JsonBody(b): JsonBody<J
     if r.match_id.is_some() {
         return Err(ApiError::conflict("room_state", "the room is in a match"));
     }
+    // 1.1.15: in a team or in the stands, a member's game joins the game session: this server's game version only.
+    crate::matches::check_game_version(&core, [a.user.as_str()])?;
     let count = |t: Team| r.members.iter().filter(|m| m.team == t && !m.spectator).count();
     let (na, nb) = (count(Team::Alpha), count(Team::Bravo));
     // 1.1.7: only a launcher that asks for it joins in the stands; one that does not know them never ends up there.
@@ -949,6 +953,9 @@ pub async fn start(
             format!("{} is in another match", core.display_name(&m.user_id)),
         ));
     }
+    // 1.1.15: every member, players and spectators, once more at the start: a declaration or the configuration may
+    // have changed since they joined. Every member whose version differs is named.
+    crate::matches::check_game_version(&core, r.members.iter().map(|m| m.user_id.as_str()))?;
     let players = na + nb;
     let watchers: Vec<&RoomMember> = r.members.iter().filter(|m| m.spectator).collect();
     // The host: the owner unless configured otherwise; an owner in the stands hosts only when the operator allows it.

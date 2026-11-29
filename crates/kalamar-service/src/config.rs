@@ -85,6 +85,21 @@ pub struct Config {
     /// Protocol 1.1.7: the stands, places for spectators in a match (`spectators.md`): referees, opt-out, the wait.
     #[serde(default)]
     pub spectators: SpectatorsSection,
+    /// Protocol 1.1.15: the one game version this server plays (`[game] version`).
+    #[serde(default)]
+    pub game: GameSection,
+}
+
+/// `[game]` (protocol 1.1.15): what every player's game must be on this server. Everything optional: without it, a
+/// player's game version is never looked at.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameSection {
+    /// The game version every player and spectator must declare (the `game/<X.Y.Z>` token of the `build` their
+    /// launcher sends with `PUT /v1/me/game`), for example `"12.0.1"`. A player whose launcher declares another version,
+    /// or none, cannot create or join a room, start one, search a queue, enter an activity or take a place in the
+    /// stands, and is never paired; the refusals name `game_version:<version>`. Unset: no check.
+    pub version: Option<String>,
 }
 
 /// `[spectators]` (protocol 1.1.7, `spectators.md`): what holds for every place in the stands of this server. Rooms
@@ -2038,6 +2053,14 @@ impl Config {
         if self.events.heartbeat_s < 5 || self.events.buffer < 16 || self.events.max_connections_per_user < 1 {
             e.push("events: heartbeat_s >= 5, buffer >= 16, max_connections_per_user >= 1".into());
         }
+        if let Some(v) = &self.game.version
+            && kalamar_protocol::build::parse_version(v).is_none()
+        {
+            e.push(format!(
+                "game.version: `{v}` is not a version: three numbers separated by dots, such as \"12.0.1\" (each 0 \
+                 to 99999, no leading zero)"
+            ));
+        }
         e
     }
 
@@ -2414,6 +2437,34 @@ enabled = true
         assert!(c.relays[0].secret_file.is_none() && c.relays[0].secret_env.is_none());
         assert!(c.derived.is_empty() && c.warnings().is_empty() && c.check_secrets().is_empty());
         assert_eq!(c.relays[0].key(), "play.example.org:47313");
+    }
+
+    /// 1.1.15: `[game] version` is optional (a file without it requires no version) and a strict version.
+    #[test]
+    fn the_game_version_is_optional_and_strict() {
+        let relay = "[[relays]]\nhost = \"play.example.org\"\n";
+        assert_eq!(parse(relay).unwrap().game.version, None);
+        assert_eq!(parse(&format!("{relay}[game]\n")).unwrap().game.version, None);
+        let c = parse(&format!("{relay}[game]\nversion = \"12.0.1\"\n")).unwrap();
+        assert_eq!(c.game.version.as_deref(), Some("12.0.1"));
+        assert!(c.warnings().is_empty());
+        for bad in [
+            "12",
+            "12.0",
+            "12.0.1.400",
+            "v12.0.1",
+            "12.0.01",
+            " 12.0.1",
+            "",
+            "game/12.0.1",
+        ] {
+            let e = parse(&format!("{relay}[game]\nversion = \"{bad}\"\n")).unwrap_err();
+            assert!(e.contains("game.version"), "{bad:?}: {e}");
+        }
+        let e = parse(&format!("{relay}[game]\nversion = 12\n")).unwrap_err();
+        assert!(e.contains("version"), "{e}");
+        let e = parse(&format!("{relay}[game]\nversions = \"12.0.1\"\n")).unwrap_err();
+        assert!(e.contains("unknown field"), "{e}");
     }
 
     /// The entry that names the bound embedded relay gets its secret: written once, in [embedded_relay].

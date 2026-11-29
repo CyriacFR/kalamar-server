@@ -81,6 +81,7 @@ async fn serve(mut doc: toml::Table) -> (kalamar_service::app::Running, String) 
 }
 
 async fn conform(doc: toml::Table, expect_areas: &[&str]) {
+    let version_locked = doc.get("game").and_then(|g| g.get("version")).is_some();
     let (running, base) = serve(doc).await;
     let report = conformance::run(Options {
         api: base,
@@ -117,6 +118,16 @@ async fn conform(doc: toml::Table, expect_areas: &[&str]) {
         let o = report.results.iter().find(|o| o.id == id).expect(id);
         assert_eq!(o.status, Status::Pass, "{id}");
     }
+    let o = report
+        .results
+        .iter()
+        .find(|o| o.id == "core.game_version")
+        .expect("core.game_version");
+    if version_locked {
+        assert_eq!(o.status, Status::Pass, "core.game_version");
+    } else {
+        assert!(matches!(o.status, Status::Skip(_)), "core.game_version: {:?}", o.status);
+    }
     running.stop();
 }
 
@@ -135,6 +146,11 @@ async fn full_reference_configuration_is_conformant() {
         .as_table_mut()
         .expect("relay")
         .insert("host".into(), "127.0.0.1".into());
+    // 1.1.15: the whole offering plays one game version (`core.game_version`); the suite's launchers declare it, so
+    // every other scenario shows that players of that version are refused nothing.
+    let mut game = toml::Table::new();
+    game.insert("version".into(), "12.0.1".into());
+    doc.insert("game".into(), toml::Value::Table(game));
     conform(
         doc,
         &[

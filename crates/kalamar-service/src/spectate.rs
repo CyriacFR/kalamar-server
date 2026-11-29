@@ -179,17 +179,20 @@ fn may_sit(core: &Core, user: &str, who: &str, players: &[String], referee: bool
         }
 }
 
-/// Every game of the match, the newcomer's included, can play with `n` spectators in `mode`: else the
-/// `409 incompatible_game` naming what each one lacks (`missing`).
-fn check_games(core: &Core, users: &[String], mode: &str, n: usize) -> ApiResult<()> {
+/// Every game of the match, the newcomer's included, can play with `n` spectators in `mode`, and (1.1.15) the
+/// newcomer's is this server's game version: else the `409 incompatible_game` naming what each one lacks (`missing`).
+fn check_games(core: &Core, users: &[String], newcomer: &str, mode: &str, n: usize) -> ApiResult<()> {
     let mut players = Vec::new();
     for u in users {
-        let items = crate::api::account::game_caps(core, u).spectator_missing(
+        let mut items = crate::api::account::game_caps(core, u).spectator_missing(
             mode,
             n,
             core.cfg.spectators.verified_modes_only,
             false,
         );
+        if u == newcomer {
+            items.extend(crate::api::account::version_missing(core, u));
+        }
         if !items.is_empty() {
             players.push(json!({"user_id": u, "missing": items}));
         }
@@ -299,7 +302,7 @@ pub fn take_match(core: &mut Core, mid: &str, user: &str, operator: bool) -> Api
             .filter_map(|s| s.user_id.clone()),
     );
     everyone.push(user.to_string());
-    check_games(core, &everyone, &m.rules.mode, active + 1)?;
+    check_games(core, &everyone, user, &m.rules.mode, active + 1)?;
     let existing: Vec<String> = m
         .seats
         .iter()
@@ -422,7 +425,7 @@ pub fn take_series(core: &mut Core, sid: &str, user: &str, operator: bool) -> Ap
     let mut everyone = players.clone();
     everyone.extend(s.spectators.iter().map(|w| w.user.clone()));
     everyone.push(user.to_string());
-    check_games(core, &everyone, &s.mode, s.spectators.len() + 1)?;
+    check_games(core, &everyone, user, &s.mode, s.spectators.len() + 1)?;
     let Some(sr) = core.live.series.get_mut(sid) else {
         return Err(ApiError::not_found("no such series"));
     };
@@ -540,14 +543,17 @@ fn team_users(core: &Core, seats: &[(String, kalamar_protocol::Team)]) -> Value 
     json!({"alpha": pick(kalamar_protocol::Team::Alpha), "bravo": pick(kalamar_protocol::Team::Bravo)})
 }
 
-/// The caller's own game: what it lacks to watch `mode` (the others' games are checked when the place is taken).
+/// The caller's own game: what it lacks to watch `mode` (the others' games are checked when the place is taken), the
+/// server's game version included (1.1.15).
 fn own_missing(core: &Core, user: &str, mode: &str, n: usize) -> Vec<String> {
-    crate::api::account::game_caps(core, user).spectator_missing(
+    let mut items = crate::api::account::game_caps(core, user).spectator_missing(
         mode,
         n,
         core.cfg.spectators.verified_modes_only,
         false,
-    )
+    );
+    items.extend(crate::api::account::version_missing(core, user));
+    items
 }
 
 fn items_for(core: &Core, user: &str) -> Vec<Value> {

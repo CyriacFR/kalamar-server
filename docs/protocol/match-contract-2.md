@@ -108,7 +108,8 @@ the server refuses: `409 incompatible_game` with `details`:
 
 `missing` items are `contract:<version>`, `rule_key:<key>`, `rounds`, `players:<n>`, `per_team:<n>`, `uneven_teams`,
 `spectators`, `loadout:<kind>`, `mode:<id>`, `stage:<id>`, 1.1.6 `launcher:<capability>` (`launcher:draft`), 1.1.7
-`launcher:spectate`, `spectators:<n>`, `spectator_mode:<mode>`, `spectator_host`; unknown items are shown as text.
+`launcher:spectate`, `spectators:<n>`, `spectator_mode:<mode>`, `spectator_host`, 1.1.15 `game_version:<version>` (the
+server plays only that game version, [api.md](api.md#one-game-version-1115)); unknown items are shown as text.
 Queues show the same as an unmet requirement (`eligible: false`).
 
 ## 4. The `game` block of contract 2

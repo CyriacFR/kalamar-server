@@ -67,6 +67,7 @@ and `details.players[].missing`, the 1.1 items plus:
 | `spectator_mode:<mode>` | the engine cannot have spectators in that mode (or did not verify it, when the operator asks for verified modes) |
 | `spectator_host` | the engine was not run with a host in the stands |
 | `contract:2` | as in 1.1 |
+| `game_version:<version>` | 1.1.15: the newcomer's game is not the one version the server plays ([api.md](api.md#one-game-version-1115)); a spectator's game joins the session like a player's |
 
 The refusal comes **before** a place is given (taking it, joining or moving into the stands) and again when a room
 starts, never as a match bound to fail.

@@ -55,6 +55,42 @@ A version that added no migration: stop, put the previous binaries back, start. 
 database migrated by a newer version is refused by an older program, with the schema number it found and its own.
 Stop the service and restore the backup of step 1 (what happened since is lost), or keep the newer version.
 
+## New in 1.1.15: one game version, if you ask for it
+
+**Nothing changes by itself.** Without a `[game]` section the service never looks at a player's game version, as
+before. There is no migration: the version a launcher declares is kept inside the game declaration the database
+already holds, and the older binary still opens the database.
+
+When the game moves to a new version and players of the old one cannot play with the new one, require the new one:
+
+1. **Install and start the 1.1.15 binary first** (sections 2 to 4). An older binary refuses the section (it reports
+   an unknown field `game`, and so does its `check-config`): the setting needs the redeployed program, it is not a
+   configuration change alone.
+2. Add to the configuration, with the version your players' launchers write after `game/` in their build:
+
+   ```toml
+   [game]
+   version = "12.0.1"
+   ```
+
+3. `kalamar-service --config /etc/kalamar/kalamar.toml check-config`, then `kalamar-service --config
+   /etc/kalamar/kalamar.toml admin reload` (or a restart). `GET /v1/meta` then shows `"game": {"version": "12.0.1"}`.
+
+What players see from then on:
+
+- A player whose launcher declares another version, or none, cannot create or join a room, start one, search a queue,
+  enter an activity or take a place in the stands. Launchers that do not know the setting show the refusal as what
+  their game lacks, the text `game_version:12.0.1`; on a queue they see the unmet requirement "Game version 12.0.1
+  (yours: 11.3.0)" and cannot search. Players of the required version see no difference.
+- A search under way whose player is not of that version ends at the next pass of the matchmaker (it is never paired);
+  a match or series already under way goes on.
+- Launchers declare their game after each login (the Kalamar launcher also at each new event stream, so the restart
+  of the deploy makes every connected one declare again). Until a player's launcher has declared once to the 1.1.15
+  binary, the stored declaration has no version, and that player is refused as one who declares none; the next
+  declaration clears it, with nothing for the player to do.
+
+To stop requiring it, remove the section and reload. To go back to an older binary, remove the section first.
+
 ## Defaults to know in 1.1.13
 
 The first public revision:

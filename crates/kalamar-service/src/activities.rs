@@ -486,6 +486,15 @@ fn unavailable(m: &str) -> ApiError {
     ApiError::conflict("action_unavailable", m)
 }
 
+/// 1.1.15: those of `users` whose game is not (or no longer) the version `[game] version` requires.
+fn version_stale(core: &Core, users: &[String]) -> Vec<String> {
+    users
+        .iter()
+        .filter(|u| crate::api::account::version_missing(core, u).is_some())
+        .cloned()
+        .collect()
+}
+
 /// `POST /v1/activities/{activity_id}/actions/{action_id}`.
 pub async fn act(
     State(st): State<AppState>,
@@ -535,6 +544,15 @@ pub async fn act(
             ),
         );
     }
+    // 1.1.15: an activity's games are played with this server's game version only (`[game] version`).
+    if matches!(action.as_str(), "register" | "find")
+        && let Some((id, label, false)) = crate::api::account::version_requirement(&core, &a.user)
+    {
+        return Err(
+            ApiError::forbidden("not_eligible", "your game is not the version this server plays")
+                .details(json!({"requirements": [{"id": id, "label": label}]})),
+        );
+    }
     // Security review M7: a tournament without guest accounts (`[auth.guest] ranked = false`).
     if e.kind == "tournament" && action == "register" && !crate::auth::may_play_ranked(&core, &a.user) {
         return Err(
@@ -544,10 +562,15 @@ pub async fn act(
     }
     let notice = match (e.kind.as_str(), action.as_str()) {
         ("tournament", "register") => {
-            let l = live(&mut core, &id);
-            if l.state != "open" {
+            if live(&mut core, &id).state != "open" {
                 return Err(unavailable("registration is closed"));
             }
+            // 1.1.15: an entrant whose game no longer is the server's version (a new declaration, a reload) leaves
+            // before the bracket is drawn.
+            let entrants = live(&mut core, &id).entrants.clone();
+            let stale = version_stale(&core, &entrants);
+            let l = live(&mut core, &id);
+            l.entrants.retain(|u| !stale.contains(u));
             if l.entrants.contains(&a.user) {
                 return Err(unavailable("you are registered"));
             }
@@ -577,7 +600,11 @@ pub async fn act(
             if busy {
                 return Err(ApiError::conflict("in_match", "you are in a match"));
             }
+            // 1.1.15: a waiting player whose game no longer is the server's version is never paired.
+            let waiting = live(&mut core, &id).waiting.clone();
+            let stale = version_stale(&core, &waiting);
             let l = live(&mut core, &id);
+            l.waiting.retain(|u| !stale.contains(u));
             if l.waiting.contains(&a.user) {
                 return Err(unavailable("you are already waiting"));
             }

@@ -155,6 +155,17 @@ Nothing here is needed: a launcher that ignores `participants[].rating` shows th
     `position` when it is not `null`, and the placement matches left (`provisional.remaining`) during placement. A
     player without `rating` shows none; every new match object replaces the values.
 
+## Should: name the game version (1.1.15, [api.md](api.md#one-game-version-1115))
+
+A server whose meta has `game.version` plays that game version only; a launcher that names none there is refused
+everything that leads to a match.
+
+45. Put one token `game/<X.Y.Z>` in `build` (`game/12.0.1`), the version of the game the launcher runs, among the
+    other tokens of the label (single spaces between them).
+46. Show the `missing` item `game_version:<version>` of `incompatible_game`, and the queue requirement of the same id,
+    as "this server plays version `<version>` of the game"; when `meta.game.version` differs from the version the
+    launcher runs, say so on the server's page before the player tries anything.
+
 ## Never
 
 Execute anything from a server, load an image or a URL by itself, disable TLS, let the game contact anything but the

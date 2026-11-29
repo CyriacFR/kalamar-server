@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Kalamar community protocol
   version: "1.1"
-  summary: 'HTTPS API between a launcher and a community service, protocol 1.1, revision 1.1.14 (additive over 1.0).'
+  summary: 'HTTPS API between a launcher and a community service, protocol 1.1, revision 1.1.15 (additive over 1.0).'
   description: >-
     Machine-readable form of api.md and of the 1.1 documents (activities.md, series.md, match-contract-2.md,
     presentation.md, operators.md, extending.md, draft.md, spectators.md, leaving.md, relay.md); when they differ, those documents win and the difference is a bug.
@@ -1313,7 +1313,7 @@ paths:
           $ref: '#/components/responses/FeatureDisabled'
         '409':
           $ref: '#/components/responses/Error'
-          description: '`already_in_room` or `in_match`.'
+          description: '`already_in_room`, `in_match`, or 1.1.15 `incompatible_game` (`details.players[].missing`: `game_version:<version>`, the server plays only that game version).'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '422':
@@ -1385,7 +1385,7 @@ paths:
           description: '`not_found` or `feature_disabled`.'
         '409':
           $ref: '#/components/responses/Error'
-          description: '`room_full`, `room_state` or `already_in_room`.'
+          description: '`room_full`, `room_state`, `already_in_room`, or 1.1.15 `incompatible_game` (`game_version:<version>`).'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '422':
@@ -3688,6 +3688,15 @@ components:
           description: '1.1.10, optional: `free_after_report` true: a participant whose terminal report is in is free of a match that waits for the others (api.md, Lifecycle).'
           properties:
             free_after_report: {type: boolean}
+        game:
+          type: object
+          description: '1.1.15, optional: the one game version every player of this server must run (the `game/<X.Y.Z>` token of `build` in `PUT /v1/me/game`); a player whose declaration names another version, or none, is refused with `game_version:<version>` (api.md, One game version). Absent: any version.'
+          required: [version]
+          properties:
+            version:
+              type: string
+              pattern: '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$'
+              examples: ['12.0.1']
     GameContract:
       type: object
       description: 'A match contract and its versions: produced by the server in meta, implemented by the launcher in 1.1 `contracts` (match-contract.md, match-contract-2.md).'
@@ -4154,7 +4163,8 @@ components:
           items: {$ref: '#/components/schemas/GameContract'}
         build:
           type: string
-          description: 'Opaque build id. 1.1.12: names a build, never an installation: the same value for every copy of the same game build (a version, a commit, a hash of the contents), never local file sizes, times or paths. A server SHOULD neither store nor log it beyond its use; the reference server ignores it.'
+          description: 'Opaque build id. 1.1.12: names a build, never an installation: the same value for every copy of the same game build (a version, a commit, a hash of the contents), never local file sizes, times or paths. A server SHOULD neither store nor log it beyond its use. 1.1.15: one token `game/<X.Y.Z>` among tokens separated by single spaces names the game version (three numbers of 1 to 5 digits, no leading zero; another form, two such tokens or more than 256 bytes: none); the reference server keeps only that version, never the label (api.md, One game version).'
+          examples: ['kalamar/0.4.0 runtime/0123456789ab game/12.0.1']
         engine: {$ref: '#/components/schemas/EngineCapabilities'}
         modes:
           type: array
@@ -4236,7 +4246,7 @@ components:
           description: 'Open; unknown items are shown as text.'
           items:
             type: string
-            examples: ['contract:2', 'rule_key:stage', rounds, 'players:8', 'per_team:4', uneven_teams, spectators, 'loadout:weapon', 'mode:<mode id>', 'stage:<stage id>', 'launcher:draft', 'launcher:spectate', 'spectators:2', 'spectator_mode:<mode id>', spectator_host]
+            examples: ['contract:2', 'rule_key:stage', rounds, 'players:8', 'per_team:4', uneven_teams, spectators, 'loadout:weapon', 'mode:<mode id>', 'stage:<stage id>', 'launcher:draft', 'launcher:spectate', 'spectators:2', 'spectator_mode:<mode id>', spectator_host, 'game_version:12.0.1']
     State:
       type: object
       description: 'Snapshot of everything live; members exist only for declared areas (api.md Account, GET /v1/state).'

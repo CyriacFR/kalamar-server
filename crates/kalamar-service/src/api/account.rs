@@ -210,8 +210,13 @@ pub async fn put_game(
     a: Authed,
     JsonBody(body): JsonBody<Map<String, Value>>,
 ) -> ApiResult<StatusCode> {
-    let caps = GameCaps::from_json(&Value::Object(body.clone()))
+    let mut caps = GameCaps::from_json(&Value::Object(body.clone()))
         .ok_or_else(|| ApiError::invalid("/", "modes and stages: arrays of at most 256 ids"))?;
+    // 1.1.15: only the game version `build` names is kept, never `build` itself (whatever else a body says).
+    caps.game_version = body
+        .get("build")
+        .and_then(Value::as_str)
+        .and_then(kalamar_protocol::build::game_version);
     let core = st.lock();
     core.db.execute(
         "UPDATE users SET game_caps = ?1 WHERE id = ?2",
@@ -227,8 +232,12 @@ pub struct GameCaps {
     pub stages: Option<Vec<String>>,
     pub can_select_stage: bool,
     pub max_players: Option<usize>,
-    // `build` is read by nothing and not kept (security review M1: a launcher that sends the size and the
-    // modification time of the locally compiled game sends an identifier of the installation; api.md, `PUT /v1/me/game`).
+    // `build` itself is not kept (security review M1: a launcher that sends the size and the modification time of the
+    // locally compiled game sends an identifier of the installation; api.md, `PUT /v1/me/game`).
+    /// 1.1.15: the game version the `game/<X.Y.Z>` token of `build` names (`kalamar_protocol::build::game_version`),
+    /// the only thing read from it: the same for every copy of a game version, so it tells no installation apart. Set
+    /// by `PUT /v1/me/game` alone; `None`: no such token, or a declaration stored before 1.1.15.
+    pub game_version: Option<String>,
     /// Contract versions of `lan-auto-match` the launcher implements (1.0 bodies: `[1]`).
     pub contract_versions: Vec<u32>,
     /// 1.1 `engine.rounds`.
@@ -271,6 +280,18 @@ pub struct SpectatorCaps {
 pub const SPECTATE_VERSION: u32 = 1;
 
 impl GameCaps {
+    /// A declaration as stored by [`put_game`]: [`GameCaps::from_json`] and the game version kept with it (checked
+    /// again, so that only a version ever comes out).
+    pub fn from_stored(v: &Value) -> Option<GameCaps> {
+        let mut caps = GameCaps::from_json(v)?;
+        caps.game_version = v
+            .get("game_version")
+            .and_then(Value::as_str)
+            .and_then(kalamar_protocol::build::parse_version);
+        Some(caps)
+    }
+    /// A launcher's declaration (the body of `PUT /v1/me/game`). `game_version` is never read from it: only
+    /// [`put_game`] sets it, from `build`.
     pub fn from_json(v: &Value) -> Option<GameCaps> {
         let list = |k: &str| -> Option<Option<Vec<String>>> {
             match v.get(k) {
@@ -296,6 +317,7 @@ impl GameCaps {
             stages: list("stages")?,
             can_select_stage: v.get("can_select_stage").and_then(Value::as_bool).unwrap_or(false),
             max_players: v.get("max_players").and_then(Value::as_u64).map(|n| n.min(64) as usize),
+            game_version: None,
             contract_versions: {
                 let mut vs: Vec<u32> = v
                     .get("contracts")
@@ -374,7 +396,7 @@ impl GameCaps {
     }
     pub fn to_json(&self) -> Value {
         json!({"modes": self.modes, "stages": self.stages, "can_select_stage": self.can_select_stage,
-               "max_players": self.max_players,
+               "max_players": self.max_players, "game_version": self.game_version,
                "contracts": [{"id": kalamar_protocol::CONTRACT_ID, "versions": self.contract_versions}],
                "engine": {"rounds": self.rounds, "rule_keys": self.rule_keys, "match_loadout": self.match_loadout,
                           "rounds_faster": self.rounds_faster, "stage_list": self.stage_list,
@@ -420,6 +442,12 @@ impl GameCaps {
     pub fn drafts(&self) -> bool {
         self.draft.contains(&crate::draft::VERSION)
     }
+    /// 1.1.15: the item of `incompatible_game` (`game_version:<required>`) when this game's declared version is not
+    /// `required`, or unknown. Nothing when the server requires none.
+    pub fn version_missing(&self, required: Option<&str>) -> Option<String> {
+        let required = required?;
+        (self.game_version.as_deref() != Some(required)).then(|| format!("game_version:{required}"))
+    }
     /// Whether this game can run a match of `players` in `mode` with `stage`. Unknown capabilities are assumed.
     pub fn can_run(&self, players: usize, mode: &str, stage: Option<&str>) -> bool {
         self.max_players.is_none_or(|m| players <= m)
@@ -449,8 +477,40 @@ pub fn game_caps(core: &Core, user: &str) -> GameCaps {
         .flatten()
         .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| GameCaps::from_json(&v))
+        .and_then(|v| GameCaps::from_stored(&v))
         .unwrap_or_default()
+}
+
+/// 1.1.15: what `user`'s game lacks to play on this server, `game_version:<version>` of `[game] version` (see
+/// [`GameCaps::version_missing`]). Without the setting nothing is read and nothing is missing.
+pub fn version_missing(core: &Core, user: &str) -> Option<String> {
+    let required = core.cfg.game.version.as_deref()?;
+    game_caps(core, user).version_missing(Some(required))
+}
+
+/// 1.1.15: the queue (and activity) requirement `game_version:<version>` for `user`: `(id, label, met)`, or `None`
+/// when the server requires no version. The label names the player's own version when it declared another one.
+pub fn version_requirement(core: &Core, user: &str) -> Option<(String, Value, bool)> {
+    let required = core.cfg.game.version.as_deref()?;
+    let declared = game_caps(core, user).game_version;
+    let met = declared.as_deref() == Some(required);
+    let texts = match declared.as_deref() {
+        Some(_) if !met => json!({"en": "Game version {v} (yours: {d})", "fr": "Version du jeu {v} (la vôtre : {d})"}),
+        _ => json!({"en": "Game version {v}", "fr": "Version du jeu {v}"}),
+    };
+    let label: Map<String, Value> = texts
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(lang, t)| {
+            let t = t.as_str().unwrap_or_default();
+            let filled = t
+                .replace("{v}", required)
+                .replace("{d}", declared.as_deref().unwrap_or_default());
+            (lang.clone(), Value::String(filled))
+        })
+        .collect();
+    Some((format!("game_version:{required}"), Value::Object(label), met))
 }
 
 /// `GET /v1/state`.
@@ -810,4 +870,54 @@ pub async fn erase(
     let mut core = st.lock();
     erase_user(&mut core, &a.user)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1.1.15: the stored declaration holds the game version, never `build`; a body never sets the version itself;
+    /// a declaration stored before 1.1.15 (or a stored value that is not a version) has none.
+    #[test]
+    fn a_stored_declaration_keeps_only_a_version() {
+        let body = json!({"build": "kalamar/0.3.11 runtime/4cb0304a1b2c game/11.3.0", "game_version": "12.0.1",
+                          "modes": ["turf"]});
+        let mut caps = GameCaps::from_json(&body).unwrap();
+        assert_eq!(caps.game_version, None, "never read from a body");
+        caps.game_version = Some("11.3.0".into());
+        let stored = caps.to_json();
+        assert!(stored.get("build").is_none(), "{stored}");
+        assert!(!stored.to_string().contains("runtime"), "{stored}");
+        let back = GameCaps::from_stored(&stored).unwrap();
+        assert_eq!(back.game_version.as_deref(), Some("11.3.0"));
+        assert_eq!(back.modes, Some(vec!["turf".to_string()]));
+        for old in [
+            json!({"modes": ["turf"], "max_players": 8}),
+            json!({"game_version": "12.0.1 "}),
+            json!({"game_version": "game/12.0.1"}),
+            json!({"game_version": 12}),
+            json!({"game_version": null}),
+        ] {
+            assert_eq!(GameCaps::from_stored(&old).unwrap().game_version, None, "{old}");
+        }
+    }
+
+    #[test]
+    fn the_missing_item_names_the_required_version() {
+        let mut caps = GameCaps::default();
+        assert_eq!(caps.version_missing(None), None, "no setting: nothing is missing");
+        assert_eq!(
+            caps.version_missing(Some("12.0.1")).as_deref(),
+            Some("game_version:12.0.1"),
+            "undeclared"
+        );
+        caps.game_version = Some("11.3.0".into());
+        assert_eq!(caps.version_missing(None), None);
+        assert_eq!(
+            caps.version_missing(Some("12.0.1")).as_deref(),
+            Some("game_version:12.0.1")
+        );
+        caps.game_version = Some("12.0.1".into());
+        assert_eq!(caps.version_missing(Some("12.0.1")), None);
+    }
 }

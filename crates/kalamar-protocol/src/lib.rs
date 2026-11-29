@@ -1,10 +1,12 @@
 //! The normative, implementation-independent pieces of the Kalamar community protocol 1.0
 //! (`docs/protocol/`): the `lan-auto-match` match contract (member names, the rules string, room codes),
-//! result validation (checks V1 to V9) and the result decision procedure of `api.md`, "Result decision".
+//! result validation (checks V1 to V9) and the result decision procedure of `api.md`, "Result decision"; 1.1.15: the
+//! game version a launcher's `build` names ([`build`]).
 //!
 //! The reference service decides results with this crate and the conformance suite uses the same code as its
 //! oracle; another implementation may reuse it or follow the documents.
 
+pub mod build;
 pub mod contract;
 pub mod decision;
 pub mod policy;

@@ -286,6 +286,9 @@ with addresses under `example.invalid` (it erases them afterwards).
   `admin erase <user> --yes`.
 - Upgrades: **back up the database first**, then follow [upgrading.md](upgrading.md): database migrations run at
   start, and a database newer than the binary is refused, with both schema numbers.
+- A new version of the game that cannot play with the old one: `[game] version` makes every player run the one you
+  name ([upgrading.md](upgrading.md#new-in-1115-one-game-version-if-you-ask-for-it)); install the new binary before
+  you add it.
 - Backups: the database, the secret file and the relay secrets (`relay.key`).
 
 ## Capacity of a relay

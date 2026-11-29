@@ -310,6 +310,20 @@ impl Ctx {
         self.meta["limits"]["display_name"]["max_len"].as_u64().unwrap_or(10) as usize
     }
 
+    /// 1.1.15: the game version the server plays (`meta.game.version`), if it names one.
+    fn game_version(&self) -> Option<&str> {
+        self.meta["game"]["version"].as_str()
+    }
+
+    /// The `build` the suite's simulated launcher declares: with the server's game version when it names one
+    /// (1.1.15), so that every scenario plays where only that version may.
+    fn build(&self) -> String {
+        match self.game_version() {
+            Some(v) => format!("testkit game/{v}"),
+            None => "testkit".into(),
+        }
+    }
+
     /// A new account (a fresh login, or the next token of `--tokens`).
     async fn new_player(&mut self) -> Result<Player, Why> {
         self.counter += 1;
@@ -340,7 +354,7 @@ impl Ctx {
         let id = me.body["id"].as_str().unwrap_or_default().to_string();
         check!(!id.is_empty(), "GET /v1/me has no id");
         let name = me.body["display_name"].as_str().unwrap_or_default().to_string();
-        let _ = api.put("/v1/me/game", json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION}, "build": "testkit",
+        let _ = api.put("/v1/me/game", json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION}, "build": self.build(),
             // The simulated game applies imposed loadouts (it writes the required weapon and gear).
             "engine": {"match_loadout": true, "loadout": ["weapon", "gear"]}})).await;
         Ok(Player {
@@ -1111,7 +1125,7 @@ async fn core_relays(c: &mut Ctx) -> R {
         .put(
             "/v1/me/game",
             json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION},
-                   "build": "testkit", "launcher": {"relay_rtt_ms": rtt}}),
+                   "build": c.build(), "launcher": {"relay_rtt_ms": rtt}}),
         )
         .await;
     expect(&r, 204, "PUT /v1/me/game with launcher.relay_rtt_ms")?;
@@ -2991,6 +3005,7 @@ pub async fn run(opts: Options) -> Report {
     scenario!("core.account", "core", core_account);
     scenario!("core.events", "core", core_events);
     scenario!("core.capabilities", "core", core_capabilities);
+    scenario!("core.game_version", "core", core_game_version);
     scenario!("core.relays", "core", core_relays);
     scenario!("core.relay.status", "core", core_relay_status);
     for id in [
@@ -3069,7 +3084,7 @@ async fn core_capabilities(c: &mut Ctx) -> R {
     let body = json!({
         "contract": {"id": "lan-auto-match", "version": 1},
         "contracts": [{"id": "lan-auto-match", "versions": [1, 2]}],
-        "build": "testkit",
+        "build": c.build(),
         "engine": {"rule_keys": ["players", "teams", "mode", "stage"], "rounds": true, "max_players": 8,
                    "max_per_team": 4, "uneven_teams": true, "spectators": false, "loadout": ["weapon"],
                    "x-future-capability": {"anything": true}},
@@ -3086,6 +3101,115 @@ async fn core_capabilities(c: &mut Ctx) -> R {
         )
         .await;
     expect(&r, 204, "PUT /v1/me/game with a 1.0 body")?;
+    Ok(())
+}
+
+/// 1.1.15 (api.md, `PUT /v1/me/game` and Meta): a server whose `meta.game.version` names one game version refuses a
+/// player whose `build` names another version, or none: a room says `409 incompatible_game` naming the player with
+/// the item `game_version:<version>`, a queue shows the requirement of that id unmet and refuses the search
+/// (`403 not_eligible`). The same player declaring the server's version is refused nothing.
+async fn core_game_version(c: &mut Ctx) -> R {
+    let Some(v) = c.game_version().map(str::to_string) else {
+        return skip("meta.game.version not declared (the server plays any game version)");
+    };
+    check!(
+        kalamar_protocol::build::parse_version(&v).is_some(),
+        "meta.game.version `{v}` is not a version (three numbers such as 12.0.1)"
+    );
+    let item = format!("game_version:{v}");
+    let other = if v == "0.0.0" { "0.0.1" } else { "0.0.0" };
+    let p = c.new_player().await?;
+    let declaration = |build: Option<String>| {
+        let mut body = json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION},
+            "engine": {"match_loadout": true, "loadout": ["weapon", "gear"]}});
+        if let Some(b) = build {
+            body["build"] = json!(b);
+        }
+        body
+    };
+    let names = |list: &Value, who: &str| {
+        list.as_array().into_iter().flatten().any(|x| {
+            x["user_id"] == who
+                && x["missing"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|i| i == item.as_str()))
+        })
+    };
+    let searchable = |q: &&Value| q["availability"]["open"] != false && q["party"]["min"].as_u64().unwrap_or(1) <= 1;
+    for (what, build) in [
+        ("another game version", Some(format!("testkit game/{other}"))),
+        ("no game version", None),
+    ] {
+        let r = p.api.put("/v1/me/game", declaration(build)).await;
+        expect(&r, 204, &format!("PUT /v1/me/game with {what}"))?;
+        if c.declared("rooms") {
+            let r = p.api.post("/v1/rooms", json!({})).await;
+            expect_code(&r, 409, "incompatible_game", &format!("a room with {what}"))?;
+            check!(
+                names(&r.body["error"]["details"]["players"], &p.id),
+                "a room with {what}: the player is not named with `{item}`: {}",
+                compact(&r.body)
+            );
+        }
+        if c.declared("queues") {
+            let r = p.api.get("/v1/queues").await;
+            expect(&r, 200, "GET /v1/queues")?;
+            let queues = r.body["items"].as_array().cloned().unwrap_or_default();
+            for q in &queues {
+                let unmet = q["requirements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|x| x["id"] == item.as_str() && x["met"] == false && x["label"].is_object());
+                check!(
+                    unmet && q["eligible"] == false,
+                    "queue {} with {what}: the requirement `{item}` must be unmet and the queue not eligible: {}",
+                    q["id"],
+                    compact(q)
+                );
+            }
+            if let Some(q) = queues.iter().find(searchable) {
+                let id = q["id"].as_str().unwrap_or_default();
+                let r = p.api.post(&format!("/v1/queues/{id}/tickets"), json!({})).await;
+                expect_code(&r, 403, "not_eligible", &format!("a search with {what}"))?;
+                let named = r.body["error"]["details"]["requirements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|x| x["id"] == item.as_str());
+                check!(
+                    named,
+                    "a search with {what}: `{item}` is not among the requirements: {}",
+                    compact(&r.body)
+                );
+            }
+        }
+    }
+    let r = p.api.put("/v1/me/game", declaration(Some(c.build()))).await;
+    expect(&r, 204, "PUT /v1/me/game with the server's game version")?;
+    if c.declared("rooms") {
+        let r = p.api.post("/v1/rooms", json!({})).await;
+        expect(&r, 201, "a room with the server's game version")?;
+        let rid = r.body["id"].as_str().unwrap_or_default().to_string();
+        let r = p.api.post_empty(&format!("/v1/rooms/{rid}/leave")).await;
+        expect(&r, 204, "leaving the room")?;
+    }
+    if c.declared("queues") {
+        let r = p.api.get("/v1/queues").await;
+        expect(&r, 200, "GET /v1/queues")?;
+        for q in r.body["items"].as_array().into_iter().flatten() {
+            let unmet = q["requirements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| x["id"] == item.as_str() && x["met"] != true);
+            check!(
+                !unmet,
+                "queue {} with the server's game version: `{item}` is still unmet",
+                q["id"]
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3894,7 +4018,7 @@ async fn draft_source(c: &mut Ctx) -> Result<(DraftSource, Vec<String>, Value), 
 async fn declare_draft(c: &Ctx, who: &[usize], stages: &[String], drafts: bool) -> R {
     for &i in who {
         let mut body = json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION},
-            "contracts": [{"id": kalamar_protocol::CONTRACT_ID, "versions": [1, 2]}], "build": "testkit", "stages": stages, "can_select_stage": true,
+            "contracts": [{"id": kalamar_protocol::CONTRACT_ID, "versions": [1, 2]}], "build": c.build(), "stages": stages, "can_select_stage": true,
             "engine": {"match_loadout": true, "loadout": ["weapon", "gear"], "stage_list": "all"}});
         if drafts {
             body["launcher"] = json!({"draft": [1]});
@@ -4315,7 +4439,7 @@ async fn draft_leave(c: &mut Ctx) -> R {
 async fn declare_spectate(c: &Ctx, who: &[usize], watch: bool) -> R {
     for &i in who {
         let mut body = json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION},
-            "contracts": [{"id": kalamar_protocol::CONTRACT_ID, "versions": [1, 2]}], "build": "testkit",
+            "contracts": [{"id": kalamar_protocol::CONTRACT_ID, "versions": [1, 2]}], "build": c.build(),
             "engine": {"match_loadout": true, "loadout": ["weapon", "gear"], "spectators": true}});
         if watch {
             body["engine"]["spectator_seats"] = json!({"max": 2, "host": true});

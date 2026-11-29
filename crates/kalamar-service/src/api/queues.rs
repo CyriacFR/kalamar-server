@@ -107,6 +107,10 @@ fn requirements(core: &Core, q: &QueueEntry, user: &str) -> Vec<(String, Value, 
             crate::auth::may_play_ranked(core, user),
         ));
     }
+    // 1.1.15: the server's game version (`[game] version`), as an unmet requirement (`eligible: false`).
+    if let Some(r) = crate::api::account::version_requirement(core, user) {
+        out.push(r);
+    }
     let caps = crate::api::account::game_caps(core, user);
     let players = q.teams[0] + q.teams[1];
     let runnable = current_pool(q, core.now)
@@ -503,6 +507,25 @@ pub fn tick(core: &mut Core) {
                 end_ticket(core, &id, "queue_closed");
             }
             continue;
+        }
+        // 1.1.15: a search whose player no longer declares the server's game version (a new declaration, a reload
+        // that set `[game] version`) is never paired: it ends, and the queue then shows the unmet requirement.
+        if cfg.game.version.is_some() {
+            let stale: Vec<String> = core
+                .live
+                .tickets
+                .values()
+                .filter(|t| t.queue_id == q.id && t.match_id.is_none())
+                .filter(|t| {
+                    t.members
+                        .iter()
+                        .any(|u| crate::api::account::version_missing(core, u).is_some())
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            for id in stale {
+                end_ticket(core, &id, "cancelled");
+            }
         }
         let ladder = q.balance_ladder.as_deref().or(q.ladder.as_deref());
         for _ in 0..50 {
