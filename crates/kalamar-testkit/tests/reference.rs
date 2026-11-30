@@ -97,6 +97,12 @@ async fn conform(doc: toml::Table, expect_areas: &[&str]) {
     println!("{}", report.table());
     assert_eq!(report.declared, expect_areas, "declared areas");
     assert!(report.passed(), "not conformant:\n{}", report.table());
+    // 1.1.16: a server that declares cooperative matches has every scenario of the area played, none skipped.
+    if expect_areas.contains(&"coop") {
+        let coop: Vec<_> = report.results.iter().filter(|o| o.area == "coop").collect();
+        assert_eq!(coop.len(), 6, "coop scenarios");
+        assert!(coop.iter().all(|o| o.status == Status::Pass), "{}", report.table());
+    }
     // Every scenario of a declared area ran (none skipped for lack of time: the test clock is declared; the relay
     // answers; a reload needs a configuration file and is run against the binary).
     for o in &report.results {
@@ -279,6 +285,92 @@ result_policy = "casual"
 "#,
     );
     conform(doc, &["rooms"]).await;
+}
+
+/// 1.1.16: cooperative rooms beside the rooms of two teams: the matches of the `coop` area come from a room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cooperative_rooms_server_is_conformant() {
+    let doc = table(
+        r#"
+[server]
+name = "Crew rooms"
+api_url = "http://127.0.0.1/api"
+privacy_url = "https://crew.example.net/privacy"
+operator = { name = "Sam", contact = "mailto:sam@example.net" }
+[features]
+rooms = true
+queues = false
+parties = false
+friends = false
+presence = false
+ratings = false
+leaderboards = false
+stats = true
+moderation = false
+[auth.guest]
+enabled = true
+[[relays]]
+host = "127.0.0.1"
+[rooms]
+teams_choices = [[1, 1], [2, 2], [4, 4]]
+default_teams = [4, 4]
+modes = ["turf"]
+invites = false
+result_policy = "casual"
+[rooms.coop]
+modes = ["crew"]
+players = [2, 4]
+difficulties = [50, 100, 150]
+default_difficulty = 100
+result_policy = "standard"
+"#,
+    );
+    conform(doc, &["rooms", "stats", "coop"]).await;
+}
+
+/// 1.1.16: a cooperative queue beside a duel queue: the matches of the `coop` area come from the queue, three players
+/// at least, and the other queue's scenarios run as on any server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cooperative_queue_server_is_conformant() {
+    let doc = table(
+        r#"
+[server]
+name = "Crew queue"
+api_url = "http://127.0.0.1/api"
+privacy_url = "https://crew.example.net/privacy"
+operator = { name = "Alex", contact = "https://crew.example.net/contact" }
+[features]
+rooms = false
+queues = true
+parties = true
+friends = false
+presence = false
+ratings = false
+leaderboards = false
+stats = false
+moderation = false
+[auth.dev]
+enabled = true
+[[relays]]
+host = "127.0.0.1"
+[[queues]]
+id = "duel"
+name = { en = "Duel" }
+teams = [1, 1]
+pool = [{ mode = "turf" }]
+result_policy = "standard"
+[[queues]]
+id = "crew"
+name = { en = "Crew" }
+format = "coop"
+players = [3, 4]
+party_max = 2
+shrink_after_s = 30
+pool = [{ mode = "crew" }]
+result_policy = "standard"
+"#,
+    );
+    conform(doc, &["queues", "parties", "coop"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

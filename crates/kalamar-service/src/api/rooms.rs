@@ -142,7 +142,64 @@ pub fn declaration(c: &Config) -> Value {
             "late": false, "opt_out": c.spectators.opt_out, "summary": c.spectators.summary,
         });
     }
+    // 1.1.16: cooperative rooms, declared apart: the form above is untouched, so a launcher that does not know them
+    // offers nothing of them.
+    if let Some(co) = &r.coop {
+        d["coop"] = coop_declaration(c, co);
+    }
     d
+}
+
+/// 1.1.16: `rooms.coop` of `GET /v1/meta`: the form of a cooperative room (sent with `options.format = "coop"`) and
+/// its player range.
+fn coop_declaration(c: &Config, co: &crate::config::RoomsCoop) -> Value {
+    let label_of =
+        |id: &str, list: &[crate::config::CatalogEntry]| list.iter().find(|e| e.id == id).map(|e| json!(e.label));
+    let ids = |list: &[String], catalog: &[crate::config::CatalogEntry]| -> Vec<Value> {
+        list.iter()
+            .map(|id| {
+                let mut v = json!({"id": id});
+                if let Some(l) = label_of(id, catalog) {
+                    v["label"] = l;
+                }
+                v
+            })
+            .collect()
+    };
+    let mut options = Vec::new();
+    if co.modes.len() > 1 {
+        options.push(
+            json!({"key": "mode", "type": "mode", "label": {"en": "Mode", "fr": "Mode"}, "required": true,
+                            "default": co.modes[0], "values": ids(&co.modes, &c.catalog.modes)}),
+        );
+    }
+    if !co.stages.is_empty() {
+        options.push(
+            json!({"key": "stage", "type": "stage", "label": {"en": "Stage", "fr": "Stage"}, "required": false,
+                            "nullable": true, "null_label": {"en": "Game's choice", "fr": "Au choix du jeu"},
+                            "default": null, "values": ids(&co.stages, &c.catalog.stages)}),
+        );
+    }
+    if !co.difficulties.is_empty() {
+        options.push(json!({"key": "difficulty", "type": "integer",
+            "label": {"en": "Difficulty", "fr": "Difficulté"}, "required": false, "nullable": true,
+            "null_label": {"en": "Game's own", "fr": "Celle du jeu"},
+            "default": co.default_difficulty, "choices": co.difficulties}));
+    }
+    if c.rooms.password {
+        options.push(
+            json!({"key": "password", "type": "string", "label": {"en": "Password", "fr": "Mot de passe"},
+                            "required": false, "secret": true, "min_len": 1, "max_len": 32}),
+        );
+    }
+    json!({
+        "format": kalamar_protocol::coop::FORMAT,
+        "modes": co.modes,
+        "players": {"min": co.players[0], "max": co.players[1]},
+        "options": options,
+        "result_policy": co.result_policy.as_ref().unwrap_or(&c.rooms.result_policy),
+        "requires": ["launcher:coop", "contract:2"],
+    })
 }
 
 struct Opts {
@@ -155,11 +212,120 @@ struct Opts {
     /// 1.1.7: places in the stands, and who may take them.
     spectators: usize,
     spectators_who: String,
+    /// 1.1.16: a cooperative room, and its difficulty level.
+    coop: bool,
+    difficulty: Option<u32>,
+}
+
+/// 1.1.16: reads the `options` of a cooperative room against `rooms.coop`; keys absent keep `base`'s values (or the
+/// defaults). Nothing of a room of two teams applies: no teams to choose, no loadout, no draft, no stands.
+fn read_coop_options(
+    c: &Config,
+    co: &crate::config::RoomsCoop,
+    options: &Map<String, Value>,
+    base: Option<&Room>,
+) -> ApiResult<Opts> {
+    let teams = [co.players[1], 0];
+    let mut o = Opts {
+        teams,
+        mode: base
+            .map(|b| b.mode.clone())
+            .filter(|m| co.modes.contains(m))
+            .or_else(|| co.modes.first().cloned())
+            .unwrap_or_default(),
+        stage: base.and_then(|b| b.stage.clone()).filter(|s| co.stages.contains(s)),
+        password: None,
+        loadout: None,
+        draft: None,
+        spectators: 0,
+        spectators_who: "anyone".into(),
+        coop: true,
+        difficulty: match base {
+            Some(b) => b.difficulty.filter(|d| co.difficulties.contains(d)),
+            None => co.default_difficulty,
+        },
+    };
+    for (k, v) in options {
+        match k.as_str() {
+            "format" => {}
+            // What the room object shows of a cooperative room may be sent back as it is.
+            "teams" if serde_json::from_value::<[usize; 2]>(v.clone()).ok() == Some(teams) => {}
+            "mode" => match v.as_str() {
+                Some(m) if co.modes.iter().any(|x| x == m) => o.mode = m.to_string(),
+                _ => {
+                    return Err(ApiError::invalid(
+                        "/options/mode",
+                        "one of the declared cooperative modes",
+                    ));
+                }
+            },
+            "stage" if !co.stages.is_empty() || v.is_null() => match v {
+                Value::Null => o.stage = None,
+                Value::String(s) if co.stages.contains(s) => o.stage = Some(s.clone()),
+                _ => {
+                    return Err(ApiError::invalid(
+                        "/options/stage",
+                        "null or one of the declared stages",
+                    ));
+                }
+            },
+            "difficulty" if !co.difficulties.is_empty() || v.is_null() => match v {
+                Value::Null => o.difficulty = None,
+                Value::Number(n)
+                    if n.as_u64()
+                        .is_some_and(|d| co.difficulties.iter().any(|x| u64::from(*x) == d)) =>
+                {
+                    o.difficulty = n.as_u64().map(|d| d as u32);
+                }
+                _ => {
+                    return Err(ApiError::invalid(
+                        "/options/difficulty",
+                        "null or one of the declared levels",
+                    ));
+                }
+            },
+            "password" if c.rooms.password => match v {
+                Value::Null => o.password = Some(None),
+                Value::String(s) if (1..=32).contains(&s.chars().count()) => o.password = Some(Some(s.clone())),
+                _ => return Err(ApiError::invalid("/options/password", "1 to 32 characters, or null")),
+            },
+            x if x.starts_with("x-") => {}
+            _ => {
+                return Err(ApiError::invalid(
+                    &format!("/options/{k}"),
+                    "not an option of a cooperative room",
+                ));
+            }
+        }
+    }
+    Ok(o)
 }
 
 /// Reads `options` against the declaration; keys absent keep `base`'s values (or the defaults).
 fn read_options(c: &Config, options: &Map<String, Value>, base: Option<&Room>) -> ApiResult<Opts> {
     let r = &c.rooms;
+    // 1.1.16: `format` exists only on a server with cooperative rooms; a room keeps the format it was created with.
+    if let Some(co) = &r.coop {
+        let asked = match options.get("format") {
+            None => None,
+            Some(Value::String(f)) if f == "versus" => Some(false),
+            Some(Value::String(f)) if f == kalamar_protocol::coop::FORMAT => Some(true),
+            Some(_) => return Err(ApiError::invalid("/options/format", "versus or coop")),
+        };
+        let coop = match (base, asked) {
+            (Some(b), Some(a)) if b.coop != a => {
+                return Err(ApiError::invalid(
+                    "/options/format",
+                    "a room keeps its format: create another room",
+                ));
+            }
+            (Some(b), _) => b.coop,
+            (None, a) => a.unwrap_or(false),
+        };
+        if coop {
+            return read_coop_options(c, co, options, base);
+        }
+    }
     let mut o = Opts {
         teams: base.map(|b| b.teams).unwrap_or(r.default_teams),
         mode: base
@@ -178,10 +344,13 @@ fn read_options(c: &Config, options: &Map<String, Value>, base: Option<&Room>) -
             .map(|b| b.spectators_who.clone())
             .or_else(|| r.spectators.who.first().cloned())
             .unwrap_or_else(|| "anyone".into()),
+        coop: false,
+        difficulty: None,
     };
     let stands = c.features.spectators && r.spectators.max > 0;
     for (k, v) in options {
         match k.as_str() {
+            "format" if r.coop.is_some() => {}
             "spectators" if stands => match v.as_u64() {
                 Some(n) if n as usize <= r.spectators.max => o.spectators = n as usize,
                 _ => {
@@ -266,7 +435,12 @@ pub fn room_json(core: &Core, r: &Room) -> Value {
         .collect();
     let mut options =
         json!({"teams": r.teams, "mode": r.mode, "stage": r.stage, "loadout": r.loadout, "draft": r.draft});
-    let stands = core.cfg.features.spectators && core.cfg.rooms.spectators.max > 0;
+    // 1.1.16: a cooperative room: one team (`teams` is `[most players, 0]`), its format and its difficulty level.
+    if r.coop {
+        options = json!({"format": kalamar_protocol::coop::FORMAT, "teams": r.teams, "mode": r.mode, "stage": r.stage,
+                         "difficulty": r.difficulty});
+    }
+    let stands = !r.coop && core.cfg.features.spectators && core.cfg.rooms.spectators.max > 0;
     if stands {
         options["spectators"] = json!(r.spectators);
         options["spectators_who"] = json!(r.spectators_who);
@@ -287,6 +461,16 @@ pub fn room_json(core: &Core, r: &Room) -> Value {
         let taken = r.members.iter().filter(|m| m.spectator).count();
         v["spectators"] = json!({"seats": r.spectators, "taken": taken, "who": r.spectators_who,
                                  "host": core.cfg.rooms.spectators.host});
+    }
+    if r.coop {
+        let min = core
+            .cfg
+            .rooms
+            .coop
+            .as_ref()
+            .map(|c| c.players[0])
+            .unwrap_or(kalamar_protocol::coop::MIN_PLAYERS);
+        v["players"] = json!({"min": min, "max": r.teams[0]});
     }
     v
 }
@@ -504,6 +688,10 @@ pub async fn create(
         ));
     }
     let o = read_options(&core.cfg, &b.options, None)?;
+    // 1.1.16: a cooperative room is for launchers that declare the cooperative match; the others hear it now.
+    if o.coop {
+        crate::matches::check_coop(&core, [a.user.as_str()], Some((2, &o.mode, None)))?;
+    }
     let mut code = new_code(CODE_LEN);
     while core.live.room_codes.contains_key(&code) {
         code = new_code(CODE_LEN);
@@ -522,6 +710,8 @@ pub async fn create(
         draft: o.draft.flatten(),
         spectators: o.spectators,
         spectators_who: o.spectators_who,
+        coop: o.coop,
+        difficulty: o.difficulty,
         members: vec![RoomMember {
             user_id: a.user.clone(),
             team: Team::Alpha,
@@ -611,6 +801,7 @@ pub async fn patch(
     r.stage = o.stage;
     r.spectators = o.spectators;
     r.spectators_who = o.spectators_who;
+    r.difficulty = o.difficulty;
     if let Some(p) = o.password {
         r.password = p;
     }
@@ -686,6 +877,10 @@ pub async fn join(State(st): State<AppState>, a: Authed, JsonBody(b): JsonBody<J
     }
     // 1.1.15: in a team or in the stands, a member's game joins the game session: this server's game version only.
     crate::matches::check_game_version(&core, [a.user.as_str()])?;
+    // 1.1.16: a cooperative room takes only launchers that declare the cooperative match.
+    if r.coop {
+        crate::matches::check_coop(&core, [a.user.as_str()], Some((2, &r.mode, None)))?;
+    }
     let count = |t: Team| r.members.iter().filter(|m| m.team == t && !m.spectator).count();
     let (na, nb) = (count(Team::Alpha), count(Team::Bravo));
     // 1.1.7: only a launcher that asks for it joins in the stands; one that does not know them never ends up there.
@@ -934,7 +1129,25 @@ pub async fn start(
     // 1.1.7: spectators never count as players: the minimum and both teams are the players'.
     let count = |t: Team| r.members.iter().filter(|m| m.team == t && !m.spectator).count();
     let (na, nb) = (count(Team::Alpha), count(Team::Bravo));
-    if na + nb < core.cfg.rooms.min_players || na == 0 || nb == 0 {
+    // 1.1.16: a cooperative room has one team: its players are within the declared range.
+    let coop_cfg = core.cfg.rooms.coop.clone().filter(|_| r.coop);
+    if r.coop {
+        let Some(co) = &coop_cfg else {
+            return Err(ApiError::conflict(
+                "room_state",
+                "this server no longer offers cooperative rooms",
+            ));
+        };
+        if nb != 0 || na < co.players[0] || na > co.players[1] {
+            return Err(ApiError::conflict(
+                "not_enough_players",
+                format!(
+                    "a cooperative match takes {} to {} players",
+                    co.players[0], co.players[1]
+                ),
+            ));
+        }
+    } else if na + nb < core.cfg.rooms.min_players || na == 0 || nb == 0 {
         return Err(ApiError::conflict(
             "not_enough_players",
             "not enough players, or a team is empty",
@@ -957,6 +1170,15 @@ pub async fn start(
     // have changed since they joined. Every member whose version differs is named.
     crate::matches::check_game_version(&core, r.members.iter().map(|m| m.user_id.as_str()))?;
     let players = na + nb;
+    // 1.1.16: and, in a cooperative room, a launcher that declares the cooperative match and a game that runs this
+    // one: every member who cannot is named, with everything it lacks.
+    if r.coop {
+        crate::matches::check_coop(
+            &core,
+            r.members.iter().map(|m| m.user_id.as_str()),
+            Some((players, &r.mode, r.stage.as_deref())),
+        )?;
+    }
     let watchers: Vec<&RoomMember> = r.members.iter().filter(|m| m.spectator).collect();
     // The host: the owner unless configured otherwise; an owner in the stands hosts only when the operator allows it.
     let owner_watches = watchers.iter().any(|m| m.user_id == r.owner);
@@ -1047,12 +1269,32 @@ pub async fn start(
             )
             .details(json!({"players": [{"user_id": m.user_id, "missing": ["loadout:weapon"]}]})));
         }
-        if !crate::api::account::game_caps(&core, &m.user_id).can_run(players, &r.mode, r.stage.as_deref()) {
-            return Err(ApiError::conflict(
-                "incompatible_game",
-                format!("{}'s game cannot run these rules", core.display_name(&m.user_id)),
-            ));
-        }
+    }
+    // Every player whose game cannot run these rules, with what it lacks (1.1.16: `details.players[].missing`, as the
+    // other refusals; the message names the first, as before).
+    let unable: Vec<(&str, Vec<String>)> = r
+        .members
+        .iter()
+        .filter(|m| !m.spectator)
+        .map(|m| {
+            let caps = crate::api::account::game_caps(&core, &m.user_id);
+            (
+                m.user_id.as_str(),
+                caps.run_missing(players, &r.mode, r.stage.as_deref()),
+            )
+        })
+        .filter(|(_, missing)| !missing.is_empty())
+        .collect();
+    if let Some((first, _)) = unable.first() {
+        let players: Vec<Value> = unable
+            .iter()
+            .map(|(u, missing)| json!({"user_id": u, "missing": missing}))
+            .collect();
+        return Err(ApiError::conflict(
+            "incompatible_game",
+            format!("{}'s game cannot run these rules", core.display_name(first)),
+        )
+        .details(json!({"players": players})));
     }
     // Alpha first, then bravo, each in joining order; the host is the owner unless configured otherwise.
     let mut seats: Vec<NewSeat> = Vec::new();
@@ -1096,9 +1338,14 @@ pub async fn start(
         rated: false,
         ladder: None,
         season: None,
-        result_policy: core.cfg.rooms.result_policy.clone(),
+        result_policy: coop_cfg
+            .as_ref()
+            .and_then(|c| c.result_policy.clone())
+            .unwrap_or_else(|| core.cfg.rooms.result_policy.clone()),
         loadout,
         spectators: stands,
+        format: r.coop.then(|| kalamar_protocol::coop::FORMAT.to_string()),
+        difficulty: r.difficulty.filter(|_| r.coop),
     };
     let extras = MatchExtras {
         draft: r.draft.clone().map(|preset| crate::draft::DraftPlan {

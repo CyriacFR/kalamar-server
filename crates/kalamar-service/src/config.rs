@@ -1217,6 +1217,49 @@ pub struct RoomsSection {
     pub drafts: Vec<String>,
     /// 1.1.7: places in the stands a room may open (`spectators` and `spectators_who` fields).
     pub spectators: RoomStands,
+    /// 1.1.16: cooperative rooms (`[rooms.coop]`); absent: none, and nothing of them is declared.
+    pub coop: Option<RoomsCoop>,
+}
+
+/// 1.1.16 (`[rooms.coop]`): rooms whose match is cooperative: one team of `players` against the game, no opposing
+/// team, no winner. A launcher creates one with `options.format = "coop"`; only launchers that declare
+/// `launcher.coop` can create or join one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomsCoop {
+    /// The mode ids of the game that are played as a cooperative match (the first is the default). None of them may
+    /// be a mode of a match of two teams (`rooms.modes`, a queue's pool, an activity).
+    pub modes: Vec<String>,
+    /// Fewest and most players of the room's match (2 to 4).
+    #[serde(default = "coop_players")]
+    pub players: [usize; 2],
+    /// Stage ids offered besides "the game's choice". Empty: no stage field.
+    #[serde(default)]
+    pub stages: Vec<String>,
+    /// Difficulty levels offered besides "the game's own" (each 1 to 1000; the game says which exist). Empty: no
+    /// difficulty field.
+    #[serde(default)]
+    pub difficulties: Vec<u32>,
+    /// The level a new room starts with (one of `difficulties`); unset: the game's own.
+    #[serde(default)]
+    pub default_difficulty: Option<u32>,
+    /// The result policy of these rooms' matches (default: `rooms.result_policy`).
+    #[serde(default)]
+    pub result_policy: Option<String>,
+}
+
+fn coop_players() -> [usize; 2] {
+    [kalamar_protocol::coop::MIN_PLAYERS, kalamar_protocol::coop::MAX_PLAYERS]
+}
+
+/// 1.1.16: whether `[min, max]` is a player range of a cooperative match.
+fn coop_range(p: [usize; 2]) -> bool {
+    kalamar_protocol::coop::MIN_PLAYERS <= p[0] && p[0] <= p[1] && p[1] <= kalamar_protocol::coop::MAX_PLAYERS
+}
+
+/// 1.1.16: whether `d` is a difficulty level the server passes on.
+fn coop_difficulty(d: u32) -> bool {
+    (kalamar_protocol::coop::DIFFICULTY_MIN..=kalamar_protocol::coop::DIFFICULTY_MAX).contains(&i64::from(d))
 }
 
 impl Default for RoomsSection {
@@ -1237,6 +1280,7 @@ impl Default for RoomsSection {
             loadouts: Vec::new(),
             drafts: Vec::new(),
             spectators: RoomStands::default(),
+            coop: None,
         }
     }
 }
@@ -1302,6 +1346,8 @@ pub struct QueueEntry {
     pub description: Text,
     #[serde(default)]
     pub order: i64,
+    /// The teams of a match of two teams (required unless `format = "coop"`, which takes `players` instead).
+    #[serde(default)]
     pub teams: [usize; 2],
     #[serde(default)]
     pub min_teams: Option<[usize; 2]>,
@@ -1345,6 +1391,18 @@ pub struct QueueEntry {
     /// draft).
     #[serde(default)]
     pub spectators: Option<Stands>,
+    /// 1.1.16: `versus` (default: two teams, `teams`) or `coop` (a cooperative match: one team of `players` against
+    /// the game, no winner, never rated).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// 1.1.16, `format = "coop"`: fewest and most players of a match (2 to 4). A match starts at once with the most,
+    /// or with the fewest once the oldest search waited `shrink_after_s`.
+    #[serde(default)]
+    pub players: Option<[usize; 2]>,
+    /// 1.1.16, `format = "coop"`: the difficulty level of the queue's matches (1 to 1000; the game says which exist);
+    /// unset: the game's own.
+    #[serde(default)]
+    pub difficulty: Option<u32>,
 }
 
 fn default_shrink() -> i64 {
@@ -1360,6 +1418,21 @@ fn default_selection() -> String {
 impl QueueEntry {
     pub fn min_teams(&self) -> [usize; 2] {
         self.min_teams.unwrap_or(self.teams)
+    }
+    /// 1.1.16: the queue's matches are cooperative (`format = "coop"`).
+    pub fn is_coop(&self) -> bool {
+        self.format.as_deref() == Some(kalamar_protocol::coop::FORMAT)
+    }
+    /// 1.1.16: fewest and most players of a cooperative queue's match.
+    pub fn coop_players(&self) -> [usize; 2] {
+        self.players.unwrap_or_else(coop_players)
+    }
+    /// Every mode id of the queue's pools.
+    fn modes(&self) -> impl Iterator<Item = &str> {
+        self.pool
+            .iter()
+            .chain(self.rotation.iter().flat_map(|r| r.pools.iter().flatten()))
+            .map(|e| e.mode.as_str())
     }
 }
 
@@ -1942,6 +2015,24 @@ impl Config {
             if r.host != "owner" && r.host != "random" {
                 e.push("rooms.host: `owner` or `random`".into());
             }
+            // 1.1.16: cooperative rooms.
+            if let Some(c) = &r.coop {
+                if c.modes.is_empty() || c.modes.iter().any(|m| !(1..=64).contains(&m.len())) {
+                    e.push("rooms.coop.modes: at least one mode id (the game's id of a cooperative mode)".into());
+                }
+                if !coop_range(c.players) {
+                    e.push("rooms.coop.players: [fewest, most] with 2 <= fewest <= most <= 4".into());
+                }
+                if c.difficulties.len() > 64 || c.difficulties.iter().any(|d| !coop_difficulty(*d)) {
+                    e.push("rooms.coop.difficulties: at most 64 levels, each 1 to 1000".into());
+                }
+                if c.default_difficulty.is_some_and(|d| !c.difficulties.contains(&d)) {
+                    e.push("rooms.coop.default_difficulty must be one of rooms.coop.difficulties".into());
+                }
+                if c.result_policy.as_ref().is_some_and(|p| self.policy(p).is_none()) {
+                    e.push("rooms.coop.result_policy: unknown policy".into());
+                }
+            }
         }
         if f.queues && self.queues.is_empty() {
             e.push("features.queues needs at least one [[queues]]".into());
@@ -1952,18 +2043,33 @@ impl Config {
             if !qids.insert(q.id.as_str()) || !crate::util::is_id(&q.id) {
                 e.push(format!("{n}: duplicate or bad id"));
             }
-            let min = q.min_teams();
-            if q.teams[0] < 1 || q.teams[1] < 1 || q.teams[0] + q.teams[1] > MAX_PLAYERS {
-                e.push(format!("{n}.teams: each team 1+, at most 8 players"));
+            if q.format.as_deref().is_some_and(|f| f != "versus" && f != "coop") {
+                e.push(format!("{n}.format: `versus` (two teams, the default) or `coop`"));
             }
-            if min[0] < 1 || min[1] < 1 || min[0] > q.teams[0] || min[1] > q.teams[1] {
-                e.push(format!("{n}.min_teams: between [1, 1] and teams"));
-            }
-            if q.teams[0] - min[0] != q.teams[1] - min[1] {
-                e.push(format!("{n}.min_teams: both teams shrink by the same number"));
-            }
-            if q.party_min < 1 || q.party_max < q.party_min || q.party_max > q.teams[0].max(q.teams[1]) {
-                e.push(format!("{n}: 1 <= party_min <= party_max <= the larger team"));
+            if q.is_coop() {
+                self.validate_coop_queue(q, &n, &mut e);
+            } else {
+                let min = q.min_teams();
+                if q.teams == [0, 0] {
+                    e.push(format!(
+                        "{n}.teams: missing (the sizes of the two teams, such as [4, 4])"
+                    ));
+                } else if q.teams[0] < 1 || q.teams[1] < 1 || q.teams[0] + q.teams[1] > MAX_PLAYERS {
+                    e.push(format!("{n}.teams: each team 1+, at most 8 players"));
+                }
+                if min[0] < 1 || min[1] < 1 || min[0] > q.teams[0] || min[1] > q.teams[1] {
+                    e.push(format!("{n}.min_teams: between [1, 1] and teams"));
+                } else if q.teams[0] - min[0] != q.teams[1] - min[1] {
+                    e.push(format!("{n}.min_teams: both teams shrink by the same number"));
+                }
+                if q.party_min < 1 || q.party_max < q.party_min || q.party_max > q.teams[0].max(q.teams[1]) {
+                    e.push(format!("{n}: 1 <= party_min <= party_max <= the larger team"));
+                }
+                if q.players.is_some() || q.difficulty.is_some() {
+                    e.push(format!(
+                        "{n}: `players` and `difficulty` are for a cooperative queue (format = \"coop\")"
+                    ));
+                }
             }
             if q.party_max > 1 && !f.parties {
                 e.push(format!("{n}: party_max > 1 needs features.parties"));
@@ -2020,6 +2126,7 @@ impl Config {
         if self.penalties.cooldowns_s.is_empty() || self.penalties.window_s < 60 {
             e.push("penalties: at least one cooldown, window_s >= 60".into());
         }
+        self.validate_coop_modes(&mut e);
         crate::activities::validate(self, &mut e);
         crate::badges::validate(self, &mut e);
         crate::draft::validate(self, &mut e);
@@ -2062,6 +2169,119 @@ impl Config {
             ));
         }
         e
+    }
+
+    /// 1.1.16: a cooperative queue: a player range instead of teams, and nothing that needs two teams or a winner.
+    fn validate_coop_queue(&self, q: &QueueEntry, n: &str, e: &mut Vec<String>) {
+        let no =
+            |what: &str, why: &str| format!("{n}: a cooperative queue (format = \"coop\") cannot have {what}: {why}");
+        if q.teams != [0, 0] || q.min_teams.is_some() {
+            e.push(no(
+                "`teams` or `min_teams`",
+                "it has one team; set `players = [fewest, most]` instead",
+            ));
+        }
+        let p = q.coop_players();
+        if !coop_range(p) {
+            e.push(format!("{n}.players: [fewest, most] with 2 <= fewest <= most <= 4"));
+        }
+        if q.party_min < 1 || q.party_max < q.party_min || q.party_max > p[1] {
+            e.push(format!("{n}: 1 <= party_min <= party_max <= the most players"));
+        }
+        if q.difficulty.is_some_and(|d| !coop_difficulty(d)) {
+            e.push(format!("{n}.difficulty: 1 to 1000"));
+        }
+        if q.rated {
+            e.push(no(
+                "`rated = true`",
+                "its matches have no winner, so no rating can change",
+            ));
+        }
+        if q.ladder.is_some() || q.balance_ladder.is_some() {
+            e.push(no(
+                "a `ladder` or a `balance_ladder`",
+                "its matches are never rated and have no teams to balance",
+            ));
+        }
+        if q.draft.is_some() {
+            e.push(no("a `draft`", "a draft is between two teams"));
+        }
+        if q.spectators.is_some() {
+            e.push(no("`spectators`", "the game has no stands in a cooperative match"));
+        }
+        if q.loadout.is_some() {
+            e.push(no(
+                "a `loadout`",
+                "the game hands out the weapons of a cooperative match",
+            ));
+        }
+    }
+
+    /// 1.1.16: this server offers cooperative matches: a cooperative queue, or cooperative rooms.
+    pub fn offers_coop(&self) -> bool {
+        (self.features.queues && self.queues.iter().any(|q| q.is_coop()))
+            || (self.features.rooms && self.rooms.coop.is_some())
+    }
+
+    /// The `features` list of the discovery document and `GET /v1/meta`: the areas switched on, and 1.1.16 `coop`
+    /// when the server offers cooperative matches (a launcher that does not know the id shows nothing new).
+    pub fn declared_features(&self) -> Vec<&'static str> {
+        let mut v = self.features.declared();
+        if self.offers_coop() {
+            let at = v.iter().position(|x| *x == "test-clock").unwrap_or(v.len());
+            v.insert(at, "coop");
+        }
+        v
+    }
+
+    /// 1.1.16: the mode ids played as cooperative matches (cooperative queues' pools and `rooms.coop.modes`).
+    pub fn coop_modes(&self) -> std::collections::BTreeSet<&str> {
+        let rooms = self
+            .rooms
+            .coop
+            .iter()
+            .filter(|_| self.features.rooms)
+            .flat_map(|c| c.modes.iter().map(String::as_str));
+        self.queues
+            .iter()
+            .filter(|q| q.is_coop())
+            .flat_map(|q| q.modes())
+            .chain(rooms)
+            .collect()
+    }
+
+    /// 1.1.16: a mode id is played as a cooperative match or as a match of two teams, never both: the game runs it
+    /// one way only. Series and activities are between two sides, so an activity cannot name a cooperative mode.
+    fn validate_coop_modes(&self, e: &mut Vec<String>) {
+        let coop = self.coop_modes();
+        if coop.is_empty() {
+            return;
+        }
+        for q in self.queues.iter().filter(|q| !q.is_coop()) {
+            if let Some(m) = q.modes().find(|m| coop.contains(m)) {
+                e.push(format!(
+                    "queues.{}: mode `{m}` is a cooperative mode elsewhere in this file; a queue of two teams cannot \
+                     play it (set format = \"coop\" and `players` on this queue, or remove the mode)",
+                    q.id
+                ));
+            }
+        }
+        if self.features.rooms
+            && let Some(m) = self.rooms.modes.iter().find(|m| coop.contains(m.as_str()))
+        {
+            e.push(format!(
+                "rooms.modes: mode `{m}` is a cooperative mode elsewhere in this file; list it under [rooms.coop] only"
+            ));
+        }
+        for a in &self.activities {
+            if coop.contains(a.mode.as_str()) {
+                e.push(format!(
+                    "activities.{}: mode `{}` is a cooperative mode; series and activities are between two sides and \
+                     cannot play a cooperative match",
+                    a.id, a.mode
+                ));
+            }
+        }
     }
 
     /// The login providers: at least one, unique ids, every OAuth provider complete and on https, a sound password

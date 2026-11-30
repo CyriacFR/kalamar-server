@@ -166,7 +166,7 @@ at each start, and when an event `meta.changed` arrives ([events.md](events.md))
 | `protocol.versions` | yes | protocol versions served |
 | `software` | no | `{"name", "version"}`: free text about the implementation |
 | `time` | yes | the server's clock |
-| `features` | yes | declared optional areas ([overview.md](overview.md#2-areas-and-the-minimal-core)); `test-clock` additionally marks a test server ([Test clock](#test-clock)) |
+| `features` | yes | declared optional areas ([overview.md](overview.md#2-areas-and-the-minimal-core)); `test-clock` additionally marks a test server ([Test clock](#test-clock)); 1.1.16: `coop` on a server that offers [cooperative matches](#cooperative-matches-1116) |
 | `relay` | yes, or `null` | default relay `host[:port]` (informational) |
 | `relays` (1.1.9) | no | every relay a match of this server may be given: an array (at most 16) of `{"id", "host", "port"}` with optional `region` (free text) and `label` (localized). A launcher MAY measure its round trip to each ([relay.md](relay.md#4-choosing-the-relay-of-a-match)) and declare it in [`PUT /v1/me/game`](#put-v1megame--auth); it never chooses the relay of a match |
 | `revision` (1.1.9) | no | an opaque integer (at most 2^53) that grows each time the server's offer changes while it runs (announced by the event `meta.changed`), and also from one start of the server to the next as long as the server's clock moves forward; a launcher only compares it: one that kept a meta with another revision reads it again |
@@ -177,7 +177,7 @@ at each start, and when an event `meta.changed` arrives ([events.md](events.md))
 | `rules` | yes | [rules block](#rules-block) |
 | `result_policies` | yes, non-empty | [result policies](#result-policies) referenced by rooms and queues |
 | `catalog` | no | operator-provided display names for mode and stage ids: `modes` and `stages`, arrays of `{"id", "label"}`. Never a list of what exists: only names, used when the launcher cannot resolve an id from the game data |
-| `rooms` | with `rooms` | [room declaration](#room-declaration) |
+| `rooms` | with `rooms` | [room declaration](#room-declaration); 1.1.16: its optional member `coop` declares [cooperative rooms](#declarations) |
 | `queues` | with `queues` | `count` (number of queues; the list is `GET /v1/queues`) and `penalties` ([penalty declaration](#penalties)) |
 | `moderation` | with `moderation` | `report_categories`: array of `{"id", "label"}` |
 | `matches` (1.1.10) | no | `{"free_after_report": true}`: a participant whose terminal report is in is free of a match that waits for the others' reports ([Lifecycle](#lifecycle)). Absent: a participant is held until the decision |
@@ -442,6 +442,8 @@ that did not answer (`{"eu": 24, "us": 131, "asia": null}`; at most 16 entries, 
 that measured sends every relay of the list; a server uses it only to choose the relay of the player's matches,
 ignores ids it does not know, and MAY bound the values or ignore a declaration that leaves relays out
 ([relay.md](relay.md#41-several-relays-119)).
+1.1.16 adds `launcher.coop`, the versions of the [cooperative match](#cooperative-matches-1116) the launcher runs
+(`[1]`): a player whose launcher does not declare it is never seated in one.
 A server that uses it evaluates eligibility from it (a queue whose pool needs a stage choice is `eligible: false`
 with a requirement explaining why).
 
@@ -633,6 +635,9 @@ Reserved option keys:
 
 A server that offers no choice for a reserved key omits the field; the match rules then carry the server's value.
 
+1.1.16: a server with [cooperative rooms](#cooperative-matches-1116) adds the member `coop` to the declaration, with
+their own form; the options above stay those of a room of two teams.
+
 ### Room object
 
 ```json
@@ -671,7 +676,7 @@ takes `{"team": "spectator"}`, and the start counts players only ([spectators.md
 | `POST /v1/rooms/{room_id}/owner` | `{"user_id": "u_b"}` | `200` Room | `403 not_owner`, `404 not_found` |
 | `PUT /v1/rooms/{room_id}/members/{user_id}` | `{"team": "bravo"}` | `200` Room; the moved player's `ready` becomes `false` | `403 not_owner` (others than oneself), `409 team_full`, `409 room_state` |
 | `POST /v1/rooms/{room_id}/ready` | `{"ready": true}` | `200` Room | `409 room_state` |
-| `POST /v1/rooms/{room_id}/start` | — | `201` [Match](#match-object) in state `ready` | `403 not_owner`, `409 not_ready` (someone is not ready; the owner counts as ready when starting), `409 not_enough_players` (fewer than `min_players`, or a team empty), `409 room_state`, `409 incompatible_game` (a member's game cannot run the rules; 1.1.7: or play with spectators; 1.1.15: or is not the server's [game version](#one-game-version-1115)), 1.1.7 `409 spectators_refused`, 1.1.13 `503 relay_capacity` (every relay is full: nothing changed, start again later) |
+| `POST /v1/rooms/{room_id}/start` | — | `201` [Match](#match-object) in state `ready` | `403 not_owner`, `409 not_ready` (someone is not ready; the owner counts as ready when starting), `409 not_enough_players` (fewer than `min_players`, or a team empty), `409 room_state`, `409 incompatible_game` (a member's game cannot run the rules, 1.1.16: each such member in `details.players[]` with `missing`; 1.1.7: or play with spectators; 1.1.15: or is not the server's [game version](#one-game-version-1115)), 1.1.7 `409 spectators_refused`, 1.1.13 `503 relay_capacity` (every relay is full: nothing changed, start again later) |
 
 Rules: when the owner leaves, ownership passes to the longest-present member; an empty room closes. A kicked player
 cannot rejoin the same room (`403 kicked`). While `in_match`, members may leave the room (it does not affect the
@@ -684,7 +689,9 @@ have no accept phase. Join attempts by code are rate-limited to stop code guessi
 ## Queues
 
 Area `queues`. Queues are entirely the server's: it decides which exist, their formats, pools, rating, entry rules
-and opening hours. A launcher lists them exactly as given, in `order`.
+and opening hours. A launcher lists them exactly as given, in `order`. 1.1.16: a queue whose object has `format:
+"coop"` forms [cooperative matches](#declarations) (one team, `teams` `[max, 0]`); a launcher that does not run them
+is not `eligible` for it.
 
 ### Queue object
 
@@ -846,6 +853,7 @@ The participant view (`GET /v1/matches/{id}` by a participant, and every `match.
 | `deadlines` | `accept` (state `pending_accept`), `launch` (every participant must have reported its launch), `result` (the latest time for results). A deadline MAY move (the server sends `match.updated`) |
 | `cancel_reason` | `null`, or for `cancelled`: `declined`, `accept_timeout`, `room_closed`, `admin`, 1.1.6 `left` (a player abandoned the draft) (unknown: show nothing) |
 | `outcome` | `null` until the match ends `completed` or `void` ([Outcome](#outcome-object)) |
+| `rules.format`, `rules.difficulty` (1.1.16) | optional: `format` `"coop"` marks a [cooperative match](#the-match): one team (`rules.teams` `[n, 0]`, every participant in `alpha`), no `teams=` in `game.rules`, no winner, never rated; `difficulty` is the level the server set for it |
 | `draft` | 1.1.6, optional: the match's stage (and mode) draft ([draft.md](draft.md#3-the-draft-object)); kept after the match for its history |
 | `spectators` | 1.1.7, participants only: the match's spectators (`user`, `member_name`, `role`, `referee`, `launched`, `left`, `status`, `reported`), shown to every player; never in `participants`. With them `you.team` is `spectator` for a spectator, `you.seat` `player` or `spectator`, `rules.spectators` the places ([spectators.md](spectators.md#4-the-match-object)) |
 
@@ -980,6 +988,7 @@ malformed or wrong record is recorded as an invalid report, not refused), answer
 | `players` | participants only: each participant's `verdict`: `agreed`, `dissent` (reported another outcome), `invalid` (report failed validation), `error` (reported an error), `silent` (no report), `no_show` |
 | `rating_changes` | with `ratings`: [rating changes](#rating-change) of this match |
 | `rematch_id` | the match created by a `rematch` policy, else `null` |
+| `coop` (1.1.16) | the accepted record of a counted [cooperative match](#the-outcome-the-history-and-the-statistics) (`cleared`, the waves, the difficulty level, each player's counters); `winner` and `record` are then `null` |
 
 ---
 
@@ -1210,6 +1219,254 @@ change no outcome, are flagged beyond the tolerance, and with three reports or m
 
 ---
 
+## Cooperative matches (1.1.16)
+
+Area `coop`. The game can also run a match of **one team**: 2 to 4 players together against the game, with no
+opposing team and no winner among the players. A server offers it through cooperative rooms, cooperative queues, or
+both, and then lists `coop` in `features`. Which of the game's modes are played this way is the operator's
+configuration: a mode id stays an opaque string that comes from the players' games, and this specification names
+none. Nothing else of the protocol exists for such a match: no rating and no ladder, no draft, no stands, no imposed
+loadout, no series and no activity.
+
+Everything below is additive. A server that does not declare `coop` sends none of these members, and a launcher that
+does not know them is never seated in such a match.
+
+### What the launcher declares
+
+`PUT /v1/me/game` gains `launcher.coop`, the versions of the cooperative match the launcher runs (this page defines
+version 1): `"launcher": {"coop": [1]}`. A server seats a player in a cooperative match only when the player's last
+declaration has `launcher.coop` with 1 **and** contract version 2
+([match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116): every participant needs the rules, which
+contract 1 gives the host alone). The mode, the stage and the number of players are checked as for any match
+(`modes`, `stages`, `can_select_stage`, `max_players`). A player who lacks one of them is refused, never penalized,
+and never paired:
+
+| Where | Answer |
+|---|---|
+| `POST /v1/rooms` with `options.format: "coop"`, `POST /v1/rooms/join` into a cooperative room | `409 incompatible_game`, `details.players[]` naming the player with every `missing` item: `launcher:coop`, `contract:2`, and `mode:<mode id>` when the player's declared `modes` lack the room's mode |
+| `POST /v1/rooms/{room_id}/start` of a cooperative room | the same for **every** member who cannot play, each with everything it lacks: the items above, and for the match as it would start `stage:<stage id>` (the room's stage is not among the member's declared `stages`), `rule_key:stage` (its game cannot be told a stage) and `players:<n>` (more players than its `max_players`) |
+| a cooperative queue | the requirement `coop` (`met: false`, so `eligible: false`); `403 not_eligible` on a search, the requirement in `details.requirements`; the mode and the stage are the queue's ordinary requirement `game-contract` |
+
+The cause may be the launcher or the game it runs (a game version that has no cooperative match makes its launcher
+declare nothing): the error's `message` and `text` blame neither, and a launcher that shows its own text for
+`launcher:coop` says "the launcher or the game cannot play cooperative matches". A search whose player stops
+declaring it ends (the reference server ends the ticket with `reason: "cancelled"`). A launcher that does not know a
+`missing` item shows it as text, as any unknown item.
+
+1.1.16 also gives the start of a room of **two teams** these details: its `409 incompatible_game` for a member whose
+game cannot run the rules names every such player in `details.players[]` with `missing` (`mode:<id>`, `stage:<id>`,
+`rule_key:stage`, `players:<n>`), where it had a `message` only.
+
+### Declarations
+
+**Rooms.** `rooms.coop` of `GET /v1/meta`, absent when the server has no cooperative rooms. The form of the rooms of
+two teams (`rooms.options`) says nothing of them, so a launcher that does not know `rooms.coop` offers nothing new:
+
+```json
+{
+  "format": "coop",
+  "modes": ["<mode id>"],
+  "players": {"min": 2, "max": 4},
+  "options": [
+    {"key": "stage", "type": "stage", "label": {"en": "Stage"}, "required": false, "nullable": true,
+     "null_label": {"en": "Game's choice"}, "default": null, "values": [{"id": "<stage id>"}]},
+    {"key": "difficulty", "type": "integer", "label": {"en": "Difficulty"}, "required": false, "nullable": true,
+     "null_label": {"en": "Game's own"}, "default": 100, "choices": [50, 100, 150]},
+    {"key": "password", "type": "string", "label": {"en": "Password"}, "required": false, "secret": true,
+     "min_len": 1, "max_len": 32}
+  ],
+  "result_policy": "standard",
+  "requires": ["launcher:coop", "contract:2"]
+}
+```
+
+`modes` are the mode ids played as cooperative matches (the first is the default); `players` the fewest and the most
+players of a match (within 2 to 4); `options` the creation form, with the [field](#room-declaration) shapes of any
+room form. Reserved keys: `mode` (present when there are several modes), `stage`, `password`, and `difficulty`, an
+integer field whose `choices` are the levels offered and whose `null` means the game's own level. `requires` lists
+the `missing` items a launcher must not have.
+
+**Queues.** A cooperative [queue object](#queue-object) has three more members, and the members of a queue of two
+teams read as one team:
+
+| Member | Meaning |
+|---|---|
+| `format` | `"coop"`. Absent on a queue of two teams (open enum: a launcher that does not know a value does not offer the queue) |
+| `players` | `{"min", "max"}`: the fewest and the most players of a match |
+| `difficulty` | the difficulty level of the queue's matches, or `null` for the game's own |
+| `teams`, `min_teams` | `[max, 0]` and `[min, 0]`: one team, no second one |
+| `rated`, `ladder`, `draft`, `spectators` | `false`, `null`, `null`, `null` |
+| `requirements` | include `coop`, met when the caller's launcher declares the cooperative match |
+
+**The difficulty level.** An integer from 1 to 1000 that the server passes to the game without reading anything
+into it. That bound is the server's only: which levels exist is the game's business, and nothing a launcher
+declares tells the server. A level the game's room does not offer is not refused by the server: the match is
+created, the host's game stops before it starts with the engine error `rules-not-applied`
+([match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116)), and the match is void. An operator
+therefore configures only levels the game offers.
+
+**The stage.** A stage chosen for a cooperative match is checked against the players' declarations like any
+match's, and a cooperative mode's stages are not those of the other modes. Precisely, on the reference server:
+
+- a **room** whose `stage` is not `null` starts only when every member's game can be told a stage
+  (`can_select_stage`) and, for a member that declares `stages`, lists that one: otherwise the start is refused with
+  `stage:<stage id>` or `rule_key:stage` as above. With `stage: null` nothing about stages is checked and the game
+  draws;
+- a **queue** needs, for its requirement `game-contract`, one pool entry the player's game can run: an entry
+  without a stage needs the mode only, an entry with a stage needs it declared as above. A match takes an entry
+  every player can run; whatever was chosen, the stage is sent only when the host's declared `stages` list it (or
+  the host declares no list), else the game draws.
+
+So a launcher that cannot know its game's cooperative stages declares them not at all, or declares a `stages` list
+without them: its player then plays cooperative matches whose stage is unset (the game's draw) and is refused the
+others. An operator who wants every such launcher to play leaves the stage out (`stage` `null` in a queue's pool,
+no `stages` in the room form).
+
+### Rooms
+
+A launcher creates a cooperative room with `POST /v1/rooms` and `"options": {"format": "coop", ...}`, the other keys
+being those of `rooms.coop.options`. On a server without `rooms.coop`, `format` is not an option
+(`422 validation_failed`). A room keeps its format: `PATCH` with another one is refused (`422`), as is any option of
+a room of two teams (`teams` other than the room's own value, `loadout`, `draft`, `spectators`).
+
+The [room object](#room-object) of a cooperative room:
+
+```json
+{"options": {"format": "coop", "teams": [4, 0], "mode": "<mode id>", "stage": null, "difficulty": 100},
+ "players": {"min": 2, "max": 4}, "...": "the other members of any room"}
+```
+
+Every member is in team `alpha`: `PUT /v1/rooms/{room_id}/members/{user_id}` answers `409 team_full` for `bravo` and
+`409 spectators_closed` for `spectator`. The room is full at `players.max` (`409 room_full`). The owner starts it
+when every other member is ready and the room has `players.min` to `players.max` members, else
+`409 not_enough_players`. The match is `ready` at once, as any room match.
+
+### Queues
+
+Parties and the accept phase are those of any queue. How a server fills a team is its own choice; the reference
+server takes the oldest search, adds the others in order of age while their parties fit, and starts the match at once
+with `players.max`, or with at least `players.min` once the oldest search has waited the queue's shrinking delay. It
+balances nothing: there is one team.
+
+### The match
+
+The [match object](#match-object) of a cooperative match:
+
+| Member | Value |
+|---|---|
+| `rules.format` | `"coop"`. Absent in a match of two teams (open enum: a launcher that does not know a value refuses the match with `launcher-incompatible`) |
+| `rules.teams` | `[n, 0]`, `n` the players of this match |
+| `rules.difficulty` | optional: the difficulty level the server set; absent for the game's own |
+| `rules.rated`, `rules.ladder`, `rules.season` | `false`, `null`, `null` |
+| `participants[].team`, `you.team` | `alpha` for everyone |
+| `game.contract.version` | 2 |
+| `game.rules` | `mode=<mode id>,players=<n>` then, when set, `,stage=<stage id>` and `,hazard=<difficulty level>`; **no `teams=` key** ([match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116)) |
+
+It has no `draft`, no `spectators` and no `series`. Its lifecycle, deadlines, launch, status mirror and uploads are
+those of any match.
+
+### The record and its checks
+
+Each player's launcher uploads the game's result file as it is. For a cooperative match the game writes another
+record ([match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116)): an `outcome` (`cleared`, the team
+beat the game, or `failed`), the waves reached with each wave's quota and delivery, the difficulty level, and one
+entry per player; it has no `rule`, `win_team`, `winner`, `teams` or `battle_frames`. An error report is read as in
+any match.
+
+The server names only what decides the match. Every other integer member of a wave or of a player's entry is an
+**opaque counter**: bounded, kept, compared between reports with a tolerance, never interpreted. A report is a valid
+result when it passes the cooperative reading of the checks:
+
+| Check | Cooperative reading |
+|---|---|
+| V1 | `version` is 2 and `outcome` is `cleared` or `failed`; `seat`, when present, is `player` |
+| V2 | `match_id` equals `game.match_id` |
+| V3 | `role` equals the uploader's role |
+| V4 | `players` has exactly one entry per participant, by `name` equal to the member names |
+| V5 | does not apply (a cooperative record has no teams) |
+| V6 | exactly one entry has `self: true`, and it is the uploader's |
+| V7 | `mode` equals `rules.mode`; `stage_scene` equals `rules.stage` when it is not `null`; `hazard` equals `rules.difficulty` when the server set one |
+| V8 | `waves_reached` is 1 to 16 and `waves` has that many entries, numbered from 1 in order (`wave`) |
+| V9 | `stage_id` is a 32-bit integer and `hazard` 0 to 1000; each wave's `quota` and `delivered`, and every counter, are integers from 0 to 9,999,999; at most 24 counters per wave and per player; `result_code`, where the file or a wave has one, is a 32-bit integer; a player's `special`, when it has one, is an integer from 0 to 2,147,483,647; `disconnected` is a boolean; `stage_scene` has at most 64 characters |
+| V10 | a host's report does not say `settings_ok: false` |
+| V11 | does not apply |
+
+What the server does with each member of the file, one rule for the code and for this page:
+
+| Members | Kept | Compared |
+|---|---|---|
+| what decides the match: `mode`, `stage_id`, `stage_scene`, `outcome`, `hazard`, each wave's `wave`, `quota`, `delivered`, each player's `name` and `disconnected`, and **`result_code`** of the file and of each wave (the game's own code of the result, optional) | yes | exactly: reports that differ on one of them report two matches |
+| **counters**: every other member of a wave or of a player's entry whose name has 1 to 32 characters of `a-z 0-9 _` and whose value is a number | yes, under the game's names | with the tolerance of the policy's `stats` |
+| **identifiers** of what the game handed a player: the integer member `special`, and every member of such a name that is an array of at most 16 strings or numbers (kept as text) | yes | never as counters (two different identifiers are not a gap); exactly under `stats: strict` only |
+| `end_utc`, `members_at_start`, `members_at_end` (integers from 0 to 16, else left out) | yes, from the report kept | no: each game has its own |
+| anything else (`result_name`, `requested`, `room`, `settings_ok` beyond V10, a timeline, a longer list, an object) | no | no |
+
+### The decision
+
+Steps 1, 2, 4, 5 and 6 of the [result decision](#result-decision), with these differences; steps 3b, 4b, 7, 7b, 7c
+and 8 do not exist.
+
+- **What decides the match** (step 2): `mode`, `stage_id`, `stage_scene`, `outcome`, `hazard`, the waves (their
+  number and each one's `wave`, `quota` and `delivered`), the `result_code` of the file and of each wave (a report
+  that has none agrees only with reports that have none), and every player's `name` and `disconnected` flag. Reports
+  that agree on these agree; the counters are compared as the policy's `stats` says: `flag`, a gap of more than 2
+  and more than 25 % of the larger value is flagged without voiding anything; `ignore`; `strict`, every shared field
+  equal. The record kept is the agreeing report whose counters differ least from the others', ties going to the
+  host's, then to participant order.
+- **No valid result** (step 3): `void` (`no_reports`, `invalid_reports`, `aborted`). A departure is never a forfeit,
+  whatever the policy's `leave`.
+- **Errors** (step 5): an error contradicts the candidate (void, `disagreement`) unless the candidate explains it: the
+  code is a mid-match error, the participant's mirrored status reached `in-match`, and **another** participant
+  reported the candidate. Nothing in the record is asked for: the game plays on without a member whose game is gone,
+  still writes its record, and does not mark that member in it. An explained error is left out of the count of step
+  6. Nobody gains by it: the match has no winner and changes no rating.
+- **The result**: a counted match has `winner: null`, `rated: false`, `unrated_reason: null` and no `forfeit`. The
+  policy's `disconnect`, `leave`, `loadout_check`, `rated_requires_both_teams`, `witness` and `witness_from` do not
+  apply; `quorum`, `silence`, `disagreement`, `abort`, `no_show`, `stats`, `decider` and the deadlines do. A referee
+  who decides such a match names no winner (one given is ignored).
+
+What happens when a player leaves or a game vanishes: [leaving.md](leaving.md#6-cooperative-matches-1116).
+
+### The outcome, the history and the statistics
+
+The [outcome object](#outcome-object) of a counted cooperative match has `winner: null`, `record: null` (it is the
+record of a match of two teams) and the accepted record in `coop`:
+
+```json
+{
+  "decision": "agreed", "counted": true, "winner": null, "rated": false, "unrated_reason": null, "record": null,
+  "coop": {
+    "cleared": true, "outcome": "cleared", "result_code": 2, "mode": "<mode id>", "stage_id": 7,
+    "stage_scene": "<stage id>", "difficulty": 100, "waves_reached": 3, "end_utc": 1794346807,
+    "members_at_start": 1, "members_at_end": 1,
+    "waves": [{"wave": 1, "quota": 11, "delivered": 14, "result_code": 1, "<counter>": 20}],
+    "players": [{"user_id": "u_a", "name": "Camille", "disconnected": false, "<counter>": 3, "special": 77,
+                 "<list>": ["1201"]}]
+  },
+  "stats_check": {"check": "flag", "differ": false, "flagged": false, "gaps": [], "record_from": {"user_id": "u_a"}}
+}
+```
+
+`cleared` is the answer to "did the team beat the game"; `difficulty` is the record's level; `result_code` (of the
+match and of each wave) is the game's own code, present when the record has it; each wave and each player carries
+its opaque counters under the names the game gave them, each player its identifiers (`special`, and lists as arrays
+of text), and `user_id` as in `record` (`null` for an erased account). `members_at_start` and `members_at_end` are
+optional: how many **other** members of the game session the game that wrote the record kept (`stats_check.record_from`)
+heard when the match began and when its record came. Fewer at the end means that a member's game went away during
+the match, which the record's `disconnected` flags do not say
+([match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116)); they are that one game's view, not compared
+between reports. A gap of `stats_check` about a wave's counter has `wave`
+(from 1) where a player's has `user_id`. `coop` is absent from a void match. The event `match.completed`, the
+public view and the operator webhooks carry it with the rest of the outcome.
+
+In `GET /v1/users/{user_id}/matches`, a cooperative match has `rules.format`, `result: "none"` (a cleared match is
+not a win over anyone), `stats: null` (it is the line of a record of two teams), `stage` from the cooperative
+record, and `coop`: `{"cleared", "waves_reached", "difficulty", "stats"}`, `stats` being the player's own entry of
+the record. The reference server counts cooperative matches apart in `GET /v1/users/{user_id}/stats` (a group `coop`
+with `matches` and `cleared`) and leaves them out of the counts of matches and wins that badges and win rates use.
+
+---
+
 ## Ratings
 
 Areas `ratings` and `leaderboards`. **Rating systems are the server's business**: this protocol does not prescribe
@@ -1333,7 +1590,9 @@ Newest first; ended matches only (`completed` and `void`):
 }], "next_cursor": null}
 ```
 
-`result` is `win`, `loss` or `none` (void, or no winner). 1.1.11: a match won or lost by forfeit also has `forfeit`,
+`result` is `win`, `loss` or `none` (void, or no winner; 1.1.16: every
+[cooperative match](#the-outcome-the-history-and-the-statistics), which also has `rules.format`, `coop` and `stats:
+null`). 1.1.11: a match won or lost by forfeit also has `forfeit`,
 the outcome's (`reason`, `team`, `players`). `stats` is the player's line of the accepted record (1.1.8:
 the report kept, [step 2](#result-decision)), `null` when void. `rating_delta` is a number or `null`.
 
@@ -1430,7 +1689,7 @@ that became due. Answer `200` `{"time": "..."}`. Without `test-clock`, the path 
 | 409 | `in_match` | the player is in a match |
 | 409 | `match_state` | the match is not in a state that allows this |
 | 409 | `already_reported` | a different terminal report was already received |
-| 409 | `incompatible_game` | a participant's game cannot run these rules (1.1: `details.players[].missing`) |
+| 409 | `incompatible_game` | a participant's game cannot run these rules (1.1: `details.players[].missing`; 1.1.16: `launcher:coop` for a [cooperative match](#what-the-launcher-declares)) |
 | 409 | `stale_view` | 1.1: the activity view acted on is out of date |
 | 409 | `action_unavailable` | 1.1: the activity action is disabled now |
 | 403 | `not_your_turn` | 1.1.6: the draft's current turn is not the caller's to play |
@@ -1508,6 +1767,7 @@ Every addition is optional for servers (gated by `features`) and ignorable by 1.
 | relays (1.1.13) | error `503 relay_capacity` with `retry_after_s`; engine errors `relay-full`, `relay-room-full`, `relay-source-limit`, `relay-source-full` | [relay.md](relay.md#43-relays-that-announce-their-load-1113) |
 | ratings (1.1.14) | match `participants[].rating` in the participant view: each player's rating, tier and leaderboard position on the match's ladder | [above](#participant-ratings-1114) |
 | core (1.1.15) | meta `game.version`; the `build` token `game/<X.Y.Z>` of `PUT /v1/me/game`; the `missing` item and queue requirement `game_version:<version>`; `409 incompatible_game` on room creation and join | [above](#one-game-version-1115) |
+| coop (1.1.16) | feature `coop`; `PUT /v1/me/game` `launcher.coop`; the `missing` item `launcher:coop` and the queue requirement `coop`; meta `rooms.coop`, room option `format` (with `difficulty`), room `players`; queue `format`, `players`, `difficulty`; match `rules.format` and `rules.difficulty`, a `game.rules` without `teams=`; the cooperative result file, its checks and its decision; outcome `coop`, gap `wave`; history `rules.format`, `coop` | [above](#cooperative-matches-1116), [match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116), [leaving.md](leaving.md#6-cooperative-matches-1116) |
 
 Additive members: match `series` and `game.keep_open` / `game.continue_from` / contract 2 `game`; match rules
 `loadout`; `origin.kind = "activity"` with `activity_id`; match state `under_review`; result policy `decider` and

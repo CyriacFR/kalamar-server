@@ -53,6 +53,18 @@ referee's for rated results (`"required"`, `witness_from = "referees"`); the ope
 Players may refuse to be watched (`[spectators] opt_out`). Specification: [spectators.md](protocol/spectators.md);
 conformance: `--areas spectators`.
 
+## Cooperative matches
+
+A queue with `format = "coop"` and `players = [fewest, most]`, and rooms under `[rooms.coop]`, play matches of one
+team of 2 to 4 players against the game: no opposing team, no winner, no rating, and none of the draft, the stands,
+the imposed loadouts, the series or the activities. The mode ids played this way are the operator's to name; a mode
+is cooperative or not for the whole configuration. A queue fills a team with the oldest searches (parties stay
+together) and starts at once when it is full, or with the fewest players once the oldest search waited
+`shrink_after_s`. Only launchers that declare `launcher.coop` are seated; the others see what they lack. The reports
+must agree on the outcome, the waves and the stage; the record of the players who stayed counts when a guest's game
+vanished, and a match whose host's game vanished is void. Specification:
+[api.md](protocol/api.md#cooperative-matches-1116); conformance: `--areas coop`.
+
 ## Results between two machines
 
 Reports agree when they agree on what decides the match (winner, stage, every player's team and disconnection); the

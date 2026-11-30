@@ -109,7 +109,8 @@ the server refuses: `409 incompatible_game` with `details`:
 `missing` items are `contract:<version>`, `rule_key:<key>`, `rounds`, `players:<n>`, `per_team:<n>`, `uneven_teams`,
 `spectators`, `loadout:<kind>`, `mode:<id>`, `stage:<id>`, 1.1.6 `launcher:<capability>` (`launcher:draft`), 1.1.7
 `launcher:spectate`, `spectators:<n>`, `spectator_mode:<mode>`, `spectator_host`, 1.1.15 `game_version:<version>` (the
-server plays only that game version, [api.md](api.md#one-game-version-1115)); unknown items are shown as text.
+server plays only that game version, [api.md](api.md#one-game-version-1115)), 1.1.16 `launcher:coop` (the launcher
+does not run [cooperative matches](#8-cooperative-matches-1116)); unknown items are shown as text.
 Queues show the same as an unmet requirement (`eligible: false`).
 
 ## 4. The `game` block of contract 2
@@ -243,3 +244,71 @@ The launcher, when a match has `keep_open: true`:
 New launcher error codes: `launcher-loadout-unavailable`, `launcher-incompatible` (the engine lacks a capability the
 match needs; the server should not have assigned it). Under contract 2 every launcher error report carries
 `"version": 2` and `match_id` = `game.match_id`.
+
+## 8. Cooperative matches (1.1.16)
+
+The engine can run a match of one team against the game: 2 to 4 players, no opposing team, no stands, no winner
+among the players ([api.md](api.md#cooperative-matches-1116)). It needs contract 2: every participant's game is given
+the rules, and its result file is a version 2 file.
+
+**Capabilities.** A launcher that runs it declares `launcher.coop` with the version it implements (`[1]`) beside
+`contracts` with version 2; the game's mode for it is among `modes` like any other, and the stages it can be told
+among `stages`. A server never assigns such a match to a participant who did not declare it (`missing` items
+`launcher:coop`, `contract:2`).
+
+**The rules string** (`game.rules`, given to the host and to every guest):
+
+```text
+mode=<mode id>,players=<n>[,stage=<stage id>][,hazard=<difficulty level>]
+```
+
+- `mode`: the mode id, for every participant: it is what makes the game open the cooperative room instead of the
+  room of two teams.
+- `players`: 2 to 4, every participant; the host starts once that many are in the session.
+- `stage`: optional, the stage id; absent, the game draws one.
+- `hazard`: optional, the engine's key for the **difficulty level**, an integer the game's room offers; absent, the
+  room keeps its own. A server passes a level from 1 to 1000 and reads nothing into it: that bound is the server's,
+  not the game's. A level the room does not offer stops the host before the match (`rules-not-applied`), so a
+  server is configured with levels the game offers.
+- There is **no `teams=` key**: the engine refuses one in such a match (`bad-settings`). `spectators_wait` and the
+  room settings of a match of two teams do not apply.
+
+**The result file** of a match that went to its end, the same in every player's game but for `role`, `self` and the
+host's own members:
+
+```json
+{
+  "version": 2, "match_id": "<game.match_id>", "role": "host", "seat": "player", "round": 1,
+  "mode": "<mode id>", "outcome": "cleared", "result_code": 2, "result_name": "<the game's name of the result>",
+  "stage_id": 7, "stage_scene": "<stage id>", "hazard": 100, "end_utc": 1794346807,
+  "waves_reached": 3,
+  "waves": [{"wave": 1, "quota": 11, "delivered": 14, "<counter>": 20, "result_code": 1, "result_name": "..."}],
+  "players": [{"name": "Camille", "self": true, "disconnected": false, "<counter>": 3, "<list>": [1201]},
+              {"name": "Lou", "self": false, "disconnected": false, "<counter>": 0, "<list>": [1302]}],
+  "members_at_start": 1, "members_at_end": 1,
+  "requested": {"mode": "<mode id>", "stage": "random", "hazard": 100}, "settings_ok": true
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `outcome` | `cleared` (the team beat the game) or `failed`; `aborted` with no record members when the game went back to its lobby without a record (the error `match-aborted`); any other value is not a result |
+| `stage_id`, `stage_scene` | the stage played; `stage_scene` is the stage id |
+| `hazard` | the difficulty level the match was played at |
+| `waves_reached`, `waves` | the waves the record holds, numbered from 1 (`wave`), the last being the one the match ended in; each with `quota` (what the team had to deliver) and `delivered` |
+| `players` | one entry per participant: `name` (the member name), `self` (the uploader's own entry), `disconnected` |
+| `result_code` (of the file and of each wave) | the game's own code of the result, an integer; the same in every player's file, so a **shared field**: a server keeps it and compares it exactly, as part of what decides the match |
+| `special`, and arrays in a player's entry | identifiers of what the game handed the player (an integer, and lists kept as text): shared fields a server keeps but never compares as counters; they are compared only under `stats: strict` |
+| other integer members of a wave or of a player's entry | the game's own counters, under the game's names: a server keeps them and compares them between reports with a tolerance, and reads nothing into them |
+| `members_at_start`, `members_at_end` | the other members of the session whose game this one heard when the match began and when its record came; each game's own, not shared fields; a server keeps those of the report it keeps (`outcome.coop`) |
+| `requested`, `room`, `result_name`, timelines | the engine's own; not shared fields, not kept |
+| `settings_ok` | host only: the room took the stage and the difficulty level asked for |
+
+It has no `rule`, `win_team`, `winner`, `deemed_result`, `teams` or `battle_frames`. A server reads it with the
+cooperative reading of the checks and decides without a winner ([api.md](api.md#the-record-and-its-checks)).
+
+**When a game vanishes.** The engine of a guest whose host's game is gone stops with `connection-lost` and writes no
+record. The host's game plays on with the players who are left when a guest's game is gone, and writes its record at
+the end: every participant is in it, the one who is gone too, **not** marked `disconnected`, and `members_at_end` is
+below `members_at_start`. Before the match (`host-left`, `player-left`, `players-timeout`, `room-not-found`) the
+errors are those of any match ([leaving.md](leaving.md#6-cooperative-matches-1116)).

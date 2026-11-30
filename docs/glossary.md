@@ -13,6 +13,9 @@ declared in `GET /v1/meta`. Every server implements the *core*; a launcher never
 **Conformance suite** — `kalamar-testkit conformance`: scenarios played through the public API that check a server
 for the areas it declares. A server is conformant at its level when they all pass.
 
+**Cooperative match** — a match of one team of 2 to 4 players against the game, with no opposing team and no winner
+([api.md](protocol/api.md#cooperative-matches-1116)).
+
 **Core** — what every server implements: discovery, `GET /v1/meta`, at least one login, the account, the event
 stream and the match lifecycle.
 

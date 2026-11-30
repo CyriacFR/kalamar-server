@@ -526,7 +526,18 @@ pub async fn stats(State(st): State<AppState>, a: Authed, Path(user): Path<Strin
         json!({"en": "All matches", "fr": "Tous les matchs"}),
         Acc::default(),
     )];
+    // 1.1.16: cooperative matches have no win or loss and other counters: they are counted apart.
+    let (mut coop_matches, mut coop_cleared) = (0i64, 0i64);
     for (kind, origin, result, line) in &rows {
+        let coop: Option<Value> = line
+            .as_deref()
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|l| l["format"] == json!(kalamar_protocol::coop::FORMAT));
+        if let Some(l) = coop {
+            coop_matches += 1;
+            coop_cleared += (l["cleared"] == json!(true)) as i64;
+            continue;
+        }
         let key = if kind == "room" {
             "rooms".to_string()
         } else {
@@ -556,7 +567,7 @@ pub async fn stats(State(st): State<AppState>, a: Authed, Path(user): Path<Strin
             }
         }
     }
-    let groups: Vec<Value> = groups
+    let mut groups: Vec<Value> = groups
         .into_iter()
         .map(|(key, label, a)| {
             let rate = if a.matches > 0 { format!("{}%", (a.wins * 100 + a.matches / 2) / a.matches) } else { "-".into() };
@@ -574,6 +585,14 @@ pub async fn stats(State(st): State<AppState>, a: Authed, Path(user): Path<Strin
             ]})
         })
         .collect();
+    if coop_matches > 0 {
+        groups.push(
+            json!({"key": "coop", "label": {"en": "Cooperative matches", "fr": "Matchs coopératifs"}, "fields": [
+                {"key": "matches", "label": {"en": "Matches", "fr": "Matchs"}, "value": coop_matches},
+                {"key": "cleared", "label": {"en": "Cleared", "fr": "Réussis"}, "value": coop_cleared},
+            ]}),
+        );
+    }
     Ok(Json(json!({"user_id": user, "groups": groups})))
 }
 
@@ -644,6 +663,24 @@ pub async fn history(
                 }),
                 "rating_delta": delta.map(|d| d.round() as i64),
             });
+            // 1.1.16: a cooperative match: its format, its stage, what the team did and the player's own counters, in
+            // `coop`. `stats` is null: it is the line of a record of two teams, which launchers read by its members.
+            if rules["format"].is_string() {
+                item["rules"]["format"] = rules["format"].clone();
+                let mine = std::mem::take(&mut item["stats"]);
+                let c = &outcome["coop"];
+                if c.is_object() {
+                    item["stage"] = c["stage_scene"].clone();
+                    item["coop"] = json!({"cleared": c["cleared"], "waves_reached": c["waves_reached"],
+                                          "difficulty": c["difficulty"]});
+                    if let Value::Object(mut mine) = mine {
+                        for k in ["format", "cleared", "waves_reached", "difficulty"] {
+                            mine.remove(k);
+                        }
+                        item["coop"]["stats"] = Value::Object(mine);
+                    }
+                }
+            }
             // 1.1.11: a match won or lost by forfeit says why (`outcome.forfeit`).
             if outcome["forfeit"].is_object() {
                 item["forfeit"] = outcome["forfeit"].clone();

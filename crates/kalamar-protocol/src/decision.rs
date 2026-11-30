@@ -100,6 +100,19 @@ pub struct MatchSpec {
     pub loadout: Option<Value>,
     /// 1.1.7: the spectators, in order (never in the record, never counted as players).
     pub witnesses: Vec<Witness>,
+    /// 1.1.16: what kind of match it is. A cooperative match is decided by [`crate::coop`].
+    pub format: Format,
+    /// 1.1.16: the difficulty level the server set for a cooperative match (`None`: the game's own).
+    pub difficulty: Option<i64>,
+}
+
+/// 1.1.16: the kind of a match: two teams against each other (every match up to 1.1.15), or one team against the
+/// game (`rules.format: "coop"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    #[default]
+    Versus,
+    Coop,
 }
 
 /// One team line of a record (shared field).
@@ -186,7 +199,7 @@ pub enum Classified {
     Invalid(String),
 }
 
-fn int(v: &Value, key: &str, lo: i64, hi: i64) -> Result<i64, String> {
+pub(crate) fn int(v: &Value, key: &str, lo: i64, hi: i64) -> Result<i64, String> {
     let n = v
         .get(key)
         .and_then(Value::as_i64)
@@ -198,7 +211,7 @@ fn int(v: &Value, key: &str, lo: i64, hi: i64) -> Result<i64, String> {
     }
 }
 
-fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("`{key}` is not a string"))
@@ -206,7 +219,7 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// The error a report carries, when it is an error report (`None` when it is not one); `Err` when its `error` member
 /// is malformed.
-fn error_of(report: &Value) -> Option<Result<String, String>> {
+pub(crate) fn error_of(report: &Value) -> Option<Result<String, String>> {
     // Contract 2: a version 2 file whose outcome is `aborted` reports the error `match-aborted`.
     if report.get("version").and_then(Value::as_i64) == Some(2)
         && report.get("outcome").and_then(Value::as_str) == Some("aborted")
@@ -232,6 +245,18 @@ pub fn classify(report: &Value, spec: &MatchSpec, uploader: usize) -> Classified
     match validate(report, spec, uploader) {
         Ok(r) => Classified::Result(Box::new(r)),
         Err(why) => Classified::Invalid(why),
+    }
+}
+
+/// Whether the report of the player `uploader` is a valid result of the match (a versus record, or 1.1.16 a
+/// cooperative one): what starts the grace period.
+pub fn is_valid_result(report: &Value, spec: &MatchSpec, uploader: usize) -> bool {
+    match spec.format {
+        Format::Versus => matches!(classify(report, spec, uploader), Classified::Result(_)),
+        Format::Coop => matches!(
+            crate::coop::classify(report, spec, uploader),
+            crate::coop::Classified::Result(_)
+        ),
     }
 }
 
@@ -441,7 +466,7 @@ fn check(v: &Value, spec: &MatchSpec, role: Role, who: Uploader) -> Result<Recor
 
 /// Security review L-S3: a text of a report quoted in a reason (which the other participants see and the server logs):
 /// at most 32 characters, every control or format character (line breaks, bidirectional overrides) replaced by `?`.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     let mut out: String = text
         .chars()
         .take(32)
@@ -493,7 +518,7 @@ fn check_winner_scores(rule: i64, win_team: i64, deemed_result: i64, teams: &[Te
 }
 
 /// A game identifier (string or number) as text.
-fn id_text(v: &Value) -> Option<String> {
+pub(crate) fn id_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) if s.len() <= 64 => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -700,13 +725,16 @@ pub fn beyond_tolerance(field: &str, low: i64, high: i64) -> bool {
 pub struct Gap {
     /// `paint_points`, `turf_permille` (a team's), or `paint`, `kills`, `assists`, `deaths`, `specials`, `weapon` (a
     /// player's).
-    pub field: &'static str,
+    pub field: std::borrow::Cow<'static, str>,
     /// The team, for a team's score.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<Team>,
     /// The participant (index in `spec.seats`), for a player's counter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat: Option<usize>,
+    /// 1.1.16: the wave (1-based), for a wave's counter of a cooperative record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wave: Option<usize>,
     /// The smallest and the largest value reported (two different ids for a weapon).
     pub values: [Value; 2],
 }
@@ -733,7 +761,7 @@ pub struct StatsReport {
 }
 
 impl StatsReport {
-    fn none(policy: &Policy) -> StatsReport {
+    pub(crate) fn none(policy: &Policy) -> StatsReport {
         StatsReport {
             check: policy.stats,
             differ: false,
@@ -772,9 +800,10 @@ fn keep_record(
                 report.flagged = true;
                 if report.gaps.len() < MAX_GAPS {
                     report.gaps.push(Gap {
-                        field,
+                        field: field.into(),
                         team,
                         seat,
+                        wave: None,
                         values: [json!(low), json!(high)],
                     });
                 }
@@ -790,9 +819,10 @@ fn keep_record(
                 report.flagged = true;
                 if report.gaps.len() < MAX_GAPS {
                     report.gaps.push(Gap {
-                        field: "weapon",
+                        field: "weapon".into(),
                         team: None,
                         seat: Some(seat),
+                        wave: None,
                         values: [json!(first), json!(other)],
                     });
                 }
@@ -895,6 +925,8 @@ pub struct Decision {
     pub stats: StatsReport,
     /// 1.1.11: why a team lost by forfeit (decision `forfeit`), `None` otherwise.
     pub forfeit: Option<Forfeit>,
+    /// 1.1.16: the accepted record of a cooperative match (`record` is then `None`: it has no teams and no winner).
+    pub coop: Option<crate::coop::CoopRecord>,
 }
 
 /// 1.1.11: a team that lost by forfeit, and why (`outcome.forfeit`).
@@ -1051,6 +1083,7 @@ pub fn decide_no_show(policy: &Policy, spec: &MatchSpec) -> Decision {
         witnessed: false,
         stats: StatsReport::none(policy),
         forfeit: None,
+        coop: None,
     }
 }
 
@@ -1058,6 +1091,10 @@ pub fn decide_no_show(policy: &Policy, spec: &MatchSpec) -> Decision {
 pub fn decide(policy: &Policy, spec: &MatchSpec) -> Option<Decision> {
     if !policy.is_known() {
         return None;
+    }
+    // 1.1.16: a cooperative match has its own record, checks and procedure.
+    if spec.format == Format::Coop {
+        return crate::coop::decide(policy, spec);
     }
     let n = spec.seats.len();
     // Step 1: validation.
@@ -1131,6 +1168,7 @@ pub fn decide(policy: &Policy, spec: &MatchSpec) -> Option<Decision> {
         witnessed: false,
         stats: StatsReport::none(policy),
         forfeit: None,
+        coop: None,
     };
     let same = |a: &Record, b: &Record| same_outcome(policy, spec, a, b);
     // Step 3: no valid result.
@@ -1421,6 +1459,8 @@ mod tests {
             rated: true,
             loadout: None,
             witnesses: Vec::new(),
+            format: Format::Versus,
+            difficulty: None,
             seats: (0..n)
                 .map(|i| Seat {
                     member_name: format!("P{i}"),
@@ -1467,6 +1507,8 @@ mod tests {
             rated: true,
             loadout: None,
             witnesses: Vec::new(),
+            format: Format::Versus,
+            difficulty: None,
             seats: vec![
                 Seat {
                     member_name: "Alpha".into(),
@@ -2104,6 +2146,8 @@ mod tests {
             rated: true,
             loadout: None,
             witnesses: Vec::new(),
+            format: Format::Versus,
+            difficulty: None,
             seats: vec![
                 Seat {
                     member_name: "Camille".into(),
@@ -2252,8 +2296,12 @@ mod tests {
             ("agreed", true, true),
             "{d:?}"
         );
-        let fields: Vec<(&str, Option<Team>, Option<usize>)> =
-            d.stats.gaps.iter().map(|g| (g.field, g.team, g.seat)).collect();
+        let fields: Vec<(&str, Option<Team>, Option<usize>)> = d
+            .stats
+            .gaps
+            .iter()
+            .map(|g| (g.field.as_ref(), g.team, g.seat))
+            .collect();
         assert_eq!(
             fields,
             vec![("paint_points", Some(Team::Bravo), None), ("kills", None, Some(1))]

@@ -56,7 +56,8 @@ servers); 1.1.6 adds the area `draft` (scenarios `draft.declaration`, `draft.pla
 `spectators.no-capability`, `spectators.room`, `spectators.late`); 1.1.8 adds the core scenarios
 `core.match.counters` (one game's counters a little off) and `core.match.counters-gap` (far
 off), decided by the declared policy's `stats` (absent: `strict`) and, when the server declares it, checked in
-`outcome.stats_check`. A server is **1.1-conformant** at its level when the core and every area it declares pass; a 1.0-conformant
+`outcome.stats_check`. 1.1.16 adds the area `coop` (scenarios `coop.declaration`,
+`coop.no-capability`, `coop.match`, `coop.disagreement`, `coop.host-left`, `coop.guest-left`). A server is **1.1-conformant** at its level when the core and every area it declares pass; a 1.0-conformant
 server stays 1.0-conformant.
 
 ## 5. What a server must never ask of a launcher

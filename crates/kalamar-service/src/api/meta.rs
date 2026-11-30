@@ -19,7 +19,7 @@ pub async fn discovery(State(st): State<AppState>) -> Response {
         "api": s.api_url,
         "relay": c.default_relay(),
         "protocol": {"versions": kalamar_protocol::PROTOCOL_VERSIONS},
-        "features": c.features.declared(),
+        "features": c.declared_features(),
         "operator": {"name": s.operator.name, "contact": s.operator.contact},
         "rules_url": s.rules_url,
         "privacy_url": s.privacy_url,
@@ -73,7 +73,7 @@ pub async fn meta(State(st): State<AppState>) -> Json<Value> {
         "protocol": {"versions": kalamar_protocol::PROTOCOL_VERSIONS},
         "software": {"name": "kalamar-service", "version": env!("CARGO_PKG_VERSION")},
         "time": rfc3339(st.clock.now()),
-        "features": f.declared(),
+        "features": c.declared_features(),
         "relay": c.default_relay(),
         // 1.1.9: every relay a match may be given, for launchers that measure their latency to each.
         "relays": crate::relays::declaration(c),

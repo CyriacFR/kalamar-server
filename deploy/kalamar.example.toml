@@ -404,6 +404,18 @@ who = ["anyone", "invited", "friends", "referees"]   # who may sit, as offered t
 host = false                  # true: an owner in the stands may host the game session (the engine verified it)
 # wait_s = 60                 # default: [spectators] wait_s
 
+# Protocol 1.1.16: cooperative rooms, one team of 2 to 4 players against the game (no opposing team, no winner, never
+# rated). Uncomment to offer them, with the mode id your players' game has for it. Only launchers that declare they
+# run cooperative matches can create or join one; the rooms above are unchanged. A cooperative mode cannot also be a
+# mode of rooms, queues of two teams or activities. A program older than 1.1.16 refuses this section.
+# [rooms.coop]
+# modes = ["<mode id>"]         # the game's mode ids played as cooperative matches (the first is the default)
+# players = [2, 4]              # fewest and most players of a room's match (2 to 4)
+# stages = []                   # stage ids offered besides the game's choice
+# difficulties = [50, 100, 150] # levels the owner may choose (1 to 1000; the game says which exist); empty: none
+# default_difficulty = 100      # the level of a new room (one of difficulties); unset: the game's own
+# result_policy = "standard"    # default: rooms.result_policy
+
 # Queues: everything a launcher shows comes from here. teams = [alpha, bravo] (at most 8 players);
 # min_teams lets the queue start smaller after shrink_after_s per step; selection = random | rotation | fixed | game.
 [[queues]]
@@ -524,6 +536,23 @@ report_categories = [
   { id = "griefing", label = { en = "Leaving or sabotaging matches", fr = "Abandon ou sabotage" } },
   { id = "other", label = { en = "Something else", fr = "Autre chose" } },
 ]
+
+# Protocol 1.1.16: a cooperative queue: one team of `players` against the game, no winner, never rated (no ladder,
+# draft, spectators or loadout: check-config refuses them here). A match starts at once with the most players, or
+# with at least the fewest once the oldest search waited shrink_after_s. Only launchers that declare they run
+# cooperative matches can search it; the others see an unmet requirement.
+# [[queues]]
+# id = "crew"
+# name = { en = "Crew", fr = "Équipage" }
+# description = { en = "Two to four players against the game.", fr = "De deux à quatre joueurs contre le jeu." }
+# order = 50
+# format = "coop"
+# players = [2, 4]
+# shrink_after_s = 60
+# party_max = 4
+# difficulty = 100              # the level sent to the game (1 to 1000; the game says which exist); unset: its own
+# pool = [{ mode = "<mode id>" }]
+# result_policy = "standard"
 
 # Protocol 1.1 activities shown to launchers as views (docs/reference-server.md, "Activities and series"). Kinds of
 # this server: tournament (single elimination, every bracket match a best-of-N series; reopens after

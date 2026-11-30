@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use kalamar_protocol::contract::{is_valid_game_match_id, is_valid_member_name, is_valid_relay_room, parse_rules};
-use kalamar_protocol::decision::{Decision, MatchSpec, Seat, Witness, decide};
+use kalamar_protocol::decision::{Decision, Format, MatchSpec, Seat, Witness, decide};
 use kalamar_protocol::policy::{Leave, Policy};
 use kalamar_protocol::{Role, Team};
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ pub const AREAS: &[&str] = &[
     "population",
     "draft",
     "spectators",
+    "coop",
 ];
 
 #[derive(Debug, Clone)]
@@ -233,6 +234,8 @@ enum Login {
 enum Source {
     Room,
     Queue(String),
+    /// 1.1.16: a cooperative room (`options.format: "coop"`).
+    CoopRoom,
 }
 
 struct Ctx {
@@ -444,7 +447,7 @@ impl Ctx {
     /// Creates a match with the pool players `who` and returns the participant views in `who` order.
     async fn make_match(&mut self, who: &[usize], source: &Source) -> Result<Vec<Value>, Why> {
         match source {
-            Source::Room => {
+            Source::Room | Source::CoopRoom => {
                 let decl = self.meta["rooms"].clone();
                 let n = who.len();
                 let choices: Vec<[u64; 2]> = decl["options"]
@@ -459,6 +462,9 @@ impl Ctx {
                     .min_by_key(|c| c[0] + c[1])
                 {
                     options["teams"] = json!(c);
+                }
+                if matches!(source, Source::CoopRoom) {
+                    options = json!({"format": "coop"});
                 }
                 let owner = &self.pool[who[0]];
                 let r = owner.api.post("/v1/rooms", json!({"options": options})).await;
@@ -623,6 +629,8 @@ impl Ctx {
                 rated: view["rules"]["rated"] == true,
                 loadout: view["rules"].get("loadout").cloned().filter(|v| !v.is_null()),
                 witnesses: Vec::new(),
+                format: if sim.coop { Format::Coop } else { Format::Versus },
+                difficulty: sim.difficulty,
                 seats: sim
                     .seats
                     .iter()
@@ -670,10 +678,10 @@ impl Ctx {
             check!(o["rated"] == d.rated, "rated {} expected {}", o["rated"], d.rated);
             check!(o["summary"].is_object(), "outcome.summary is not localized text");
             if d.counted {
+                // 1.1.16: a cooperative match's record is `outcome.coop`.
+                let record = if sim.coop { &o["coop"] } else { &o["record"] };
                 check!(
-                    o["record"]["players"]
-                        .as_array()
-                        .is_some_and(|p| p.len() == sim.seats.len()),
+                    record["players"].as_array().is_some_and(|p| p.len() == sim.seats.len()),
                     "outcome.record.players"
                 );
             }
@@ -1970,13 +1978,15 @@ async fn queues_list(c: &mut Ctx) -> R {
             "queue id/name: {}",
             compact(q)
         );
+        // 1.1.16: a cooperative queue has one team of 2 to 4 (`coop.declaration` checks it).
+        let coop = q["format"] == kalamar_protocol::coop::FORMAT;
         check!(
-            t[0] >= 1 && t[1] >= 1 && t[0] + t[1] <= 8,
+            coop || (t[0] >= 1 && t[1] >= 1 && t[0] + t[1] <= 8),
             "queue teams outside the contract: {:?}",
             t
         );
         check!(
-            mt[0] >= 1 && mt[1] >= 1 && mt[0] <= t[0] && mt[1] <= t[1],
+            coop || (mt[0] >= 1 && mt[1] >= 1 && mt[0] <= t[0] && mt[1] <= t[1]),
             "min_teams outside teams"
         );
         check!(
@@ -3066,6 +3076,19 @@ pub async fn run(opts: Options) -> Report {
     scenario!("spectators.no-capability", "spectators", spectators_no_capability);
     scenario!("spectators.room", "spectators", spectators_room);
     scenario!("spectators.late", "spectators", spectators_late);
+    scenario!("coop.declaration", "coop", coop_declaration);
+    scenario!("coop.no-capability", "coop", coop_no_capability);
+    for id in ["coop.match", "coop.disagreement", "coop.host-left", "coop.guest-left"] {
+        if c.wanted("coop") {
+            if c.declared("coop") {
+                let r = coop_play(&mut c, id).await;
+                c.record(id, "coop", r);
+                c.reset().await;
+            } else {
+                c.record(id, "coop", Err(Why::Skip("area not declared".into())));
+            }
+        }
+    }
     scenario!("core.reload", "core", core_reload);
     scenario!("core.erase", "core", core_erase);
     for p in c.pool.drain(..) {
@@ -3075,6 +3098,395 @@ pub async fn run(opts: Options) -> Report {
     }
     report.results = c.results;
     report
+}
+
+// ---------------------------------------------------------------- 1.1.16: cooperative matches
+
+/// The declaration of a simulated launcher that runs cooperative matches (`launcher.coop`, with contract 2), or of
+/// one written before 1.1.16.
+async fn declare_coop(c: &Ctx, who: &[usize], coop: bool) -> R {
+    for &i in who {
+        let mut body = json!({"contract": {"id": kalamar_protocol::CONTRACT_ID, "version": kalamar_protocol::CONTRACT_VERSION},
+            "build": c.build(), "engine": {"match_loadout": true, "loadout": ["weapon", "gear"]}});
+        if coop {
+            body["contracts"] = json!([{"id": kalamar_protocol::CONTRACT_ID, "versions": [1, 2]}]);
+            body["launcher"] = json!({"coop": [1]});
+        }
+        let r = c.pool[i].api.put("/v1/me/game", body).await;
+        expect(&r, 204, "PUT /v1/me/game with launcher.coop")?;
+    }
+    Ok(())
+}
+
+/// The cooperative queues of the server, as the first pool player sees them.
+async fn coop_queues(c: &mut Ctx) -> Result<Vec<Value>, Why> {
+    if !c.declared("queues") {
+        return Ok(Vec::new());
+    }
+    Ok(queue_items(c)
+        .await?
+        .into_iter()
+        .filter(|q| q["format"] == kalamar_protocol::coop::FORMAT)
+        .collect())
+}
+
+/// Where cooperative matches come from: cooperative rooms if declared, else a cooperative queue open to players
+/// alone; and the fewest players of a match.
+async fn coop_source(c: &mut Ctx) -> Result<(Source, usize), Why> {
+    let rooms = &c.meta["rooms"]["coop"];
+    if c.declared("rooms") && rooms.is_object() {
+        return Ok((Source::CoopRoom, rooms["players"]["min"].as_u64().unwrap_or(2) as usize));
+    }
+    for q in coop_queues(c).await? {
+        if q["availability"]["open"] != false && q["party"]["min"].as_u64().unwrap_or(1) <= 1 {
+            return Ok((
+                Source::Queue(q["id"].as_str().unwrap_or_default().to_string()),
+                q["players"]["min"].as_u64().unwrap_or(2) as usize,
+            ));
+        }
+    }
+    fail("the server declares `coop` but neither cooperative rooms (meta rooms.coop) nor an open cooperative queue")
+}
+
+/// 1.1.16 (api.md, "Cooperative matches"): what a server that declares `coop` says of it.
+async fn coop_declaration(c: &mut Ctx) -> R {
+    let range = |p: &Value| {
+        let (min, max) = (p["min"].as_u64().unwrap_or(0), p["max"].as_u64().unwrap_or(0));
+        (2..=4).contains(&min) && min <= max && max <= 4
+    };
+    let rooms = c.meta["rooms"]["coop"].clone();
+    let queues = coop_queues(c).await?;
+    check!(
+        rooms.is_object() || !queues.is_empty(),
+        "`coop` is declared without cooperative rooms or queues"
+    );
+    if rooms.is_object() {
+        check!(rooms["format"] == "coop", "rooms.coop.format");
+        check!(
+            rooms["modes"]
+                .as_array()
+                .is_some_and(|m| !m.is_empty() && m.iter().all(Value::is_string)),
+            "rooms.coop.modes"
+        );
+        check!(
+            range(&rooms["players"]),
+            "rooms.coop.players: {}",
+            compact(&rooms["players"])
+        );
+        check!(rooms["options"].is_array(), "rooms.coop.options");
+        for f in rooms["options"].as_array().into_iter().flatten() {
+            check!(
+                f["key"].is_string() && f["type"].is_string() && f["label"].is_object() && f["required"].is_boolean(),
+                "rooms.coop field shape: {}",
+                compact(f)
+            );
+            check!(
+                !matches!(f["key"].as_str(), Some("teams" | "draft" | "loadout" | "spectators")),
+                "rooms.coop.options offers `{}`, which a cooperative match does not have",
+                f["key"]
+            );
+        }
+        check!(
+            c.policy(rooms["result_policy"].as_str().unwrap_or_default()).is_some(),
+            "rooms.coop.result_policy is not a declared policy"
+        );
+    }
+    for q in &queues {
+        check!(
+            range(&q["players"]),
+            "queue {}: players {}",
+            q["id"],
+            compact(&q["players"])
+        );
+        check!(
+            q["teams"] == json!([q["players"]["max"], 0]) && q["min_teams"] == json!([q["players"]["min"], 0]),
+            "queue {}: a cooperative queue has one team: teams [most, 0], min_teams [fewest, 0]",
+            q["id"]
+        );
+        check!(
+            q["rated"] == false && q["ladder"].is_null() && q["draft"].is_null() && q["spectators"].is_null(),
+            "queue {}: a cooperative queue is not rated and has no ladder, draft or stands",
+            q["id"]
+        );
+        check!(
+            q["requirements"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|x| x["id"] == "coop" && x["met"].is_boolean())),
+            "queue {}: no `coop` requirement",
+            q["id"]
+        );
+    }
+    Ok(())
+}
+
+/// 1.1.16: a launcher that does not declare `launcher.coop` is never seated in a cooperative match: a cooperative room
+/// refuses it at creation and at join (`409 incompatible_game` naming the player with `launcher:coop`), a cooperative
+/// queue shows the requirement `coop` unmet and refuses the search (`403 not_eligible`). Declaring it lifts both.
+async fn coop_no_capability(c: &mut Ctx) -> R {
+    let who = fresh(c, 2).await?;
+    let (old, new) = (who[0], who[1]);
+    declare_coop(c, &[new], true).await?;
+    let names = |r: &Resp, id: &str| {
+        r.body["error"]["details"]["players"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|x| {
+                x["user_id"] == id
+                    && x["missing"]
+                        .as_array()
+                        .is_some_and(|m| m.iter().any(|i| i == "launcher:coop"))
+            })
+    };
+    if c.declared("rooms") && c.meta["rooms"]["coop"].is_object() {
+        let r = c.pool[old]
+            .api
+            .post("/v1/rooms", json!({"options": {"format": "coop"}}))
+            .await;
+        expect_code(&r, 409, "incompatible_game", "a cooperative room without launcher.coop")?;
+        check!(
+            names(&r, &c.pool[old].id),
+            "the player is not named with `launcher:coop`: {}",
+            compact(&r.body)
+        );
+        let r = c.pool[new]
+            .api
+            .post("/v1/rooms", json!({"options": {"format": "coop"}}))
+            .await;
+        expect(&r, 201, "a cooperative room with launcher.coop")?;
+        check!(
+            r.body["options"]["format"] == "coop" && r.body["options"]["teams"][1] == 0,
+            "the room object of a cooperative room: {}",
+            compact(&r.body["options"])
+        );
+        let rid = r.body["id"].as_str().unwrap_or_default().to_string();
+        let code = r.body["code"].as_str().unwrap_or_default().to_string();
+        let r = c.pool[old].api.post("/v1/rooms/join", json!({"code": code})).await;
+        expect_code(
+            &r,
+            409,
+            "incompatible_game",
+            "joining a cooperative room without launcher.coop",
+        )?;
+        check!(
+            names(&r, &c.pool[old].id),
+            "join: the player is not named: {}",
+            compact(&r.body)
+        );
+        // One team: nobody moves to the other one.
+        let r = c.pool[new]
+            .api
+            .put(
+                &format!("/v1/rooms/{rid}/members/{}", c.pool[new].id),
+                json!({"team": "bravo"}),
+            )
+            .await;
+        expect_code(&r, 409, "team_full", "the other team of a cooperative room")?;
+        // Alone, the owner cannot start.
+        let r = c.pool[new].api.post_empty(&format!("/v1/rooms/{rid}/start")).await;
+        expect_code(&r, 409, "not_enough_players", "a cooperative room with one player")?;
+        let r = c.pool[new].api.post_empty(&format!("/v1/rooms/{rid}/leave")).await;
+        expect(&r, 204, "leaving the room")?;
+        // The room of two teams is still what a launcher that knows nothing of this creates.
+        let r = c.pool[old].api.post("/v1/rooms", json!({})).await;
+        expect(&r, 201, "a room of two teams without launcher.coop")?;
+        check!(
+            r.body["options"].get("format").is_none(),
+            "a room of two teams has a format member"
+        );
+        let rid = r.body["id"].as_str().unwrap_or_default().to_string();
+        let r = c.pool[old].api.post_empty(&format!("/v1/rooms/{rid}/leave")).await;
+        expect(&r, 204, "leaving the room")?;
+    }
+    for q in coop_queues(c).await? {
+        let id = q["id"].as_str().unwrap_or_default().to_string();
+        let seen = |q: &Value, met: bool| {
+            q["requirements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| x["id"] == "coop" && x["met"] == met && x["label"].is_object())
+        };
+        let r = c.pool[old].api.get(&format!("/v1/queues/{id}")).await;
+        expect(&r, 200, "GET /v1/queues/{id}")?;
+        check!(
+            seen(&r.body, false) && r.body["eligible"] == false,
+            "queue {id} without launcher.coop: `coop` must be unmet and the queue not eligible: {}",
+            compact(&r.body)
+        );
+        if q["availability"]["open"] != false && q["party"]["min"].as_u64().unwrap_or(1) <= 1 {
+            let r = c.pool[old]
+                .api
+                .post(&format!("/v1/queues/{id}/tickets"), json!({}))
+                .await;
+            expect_code(&r, 403, "not_eligible", "a cooperative search without launcher.coop")?;
+            let named = r.body["error"]["details"]["requirements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| x["id"] == "coop");
+            check!(
+                named,
+                "`coop` is not among the unmet requirements: {}",
+                compact(&r.body)
+            );
+        }
+        let r = c.pool[new].api.get(&format!("/v1/queues/{id}")).await;
+        expect(&r, 200, "GET /v1/queues/{id}")?;
+        check!(
+            seen(&r.body, true),
+            "queue {id} with launcher.coop: `coop` is still unmet"
+        );
+    }
+    // Refused, never penalized: nothing keeps the player from searching.
+    let me = c.pool[old].api.get("/v1/me").await;
+    expect(&me, 200, "GET /v1/me")?;
+    check!(
+        me.body["restrictions"]
+            .as_array()
+            .is_none_or(|r| r.iter().all(|x| x["kind"] != "queue_cooldown")),
+        "a refusal for a missing capability started a cooldown"
+    );
+    Ok(())
+}
+
+/// What every participant view of a cooperative match says (`api.md`, "Cooperative matches").
+fn check_coop_match(views: &[Value]) -> R {
+    for v in views {
+        let parts = v["participants"].as_array().cloned().unwrap_or_default();
+        let n = parts.len();
+        check!((2..=4).contains(&n), "a cooperative match of {n} players");
+        check!(
+            v["rules"]["format"] == "coop" && v["rules"]["teams"] == json!([n, 0]),
+            "rules.format / rules.teams: {}",
+            compact(&v["rules"])
+        );
+        check!(
+            v["rules"]["rated"] == false && v["rules"]["ladder"].is_null(),
+            "a cooperative match is never rated"
+        );
+        check!(
+            parts.iter().all(|p| p["team"] == "alpha") && v["you"]["team"] == "alpha",
+            "every participant of a cooperative match is in team alpha"
+        );
+        check!(
+            parts.iter().filter(|p| p["role"] == "host").count() == 1,
+            "exactly one host expected"
+        );
+        check!(
+            v.get("draft").is_none() && v.get("spectators").is_none(),
+            "a draft or stands"
+        );
+        let g = &v["game"];
+        check!(g["contract"]["version"] == 2, "a cooperative match needs contract 2");
+        check!(g["players"].as_u64() == Some(n as u64), "game.players");
+        let text = g["rules"].as_str().unwrap_or_default();
+        check!(
+            !text.contains("teams="),
+            "game.rules of a cooperative match has a teams= key: {text}"
+        );
+        let rules = parse_rules(text).ok_or_else(|| Why::Fail(format!("game.rules is malformed: {text}")))?;
+        check!(
+            rules.players == n && rules.teams.is_empty() && rules.spectators.is_empty(),
+            "game.rules players=: {text}"
+        );
+        check!(
+            rules.mode == v["rules"]["mode"].as_str().unwrap_or_default(),
+            "rules mode="
+        );
+        let level = rules
+            .other
+            .iter()
+            .find(|(k, _)| k == kalamar_protocol::coop::DIFFICULTY_KEY)
+            .map(|(_, d)| d.clone());
+        check!(
+            level == v["rules"]["difficulty"].as_u64().map(|d| d.to_string()),
+            "game.rules carries the difficulty level {level:?} where rules.difficulty is {}",
+            v["rules"]["difficulty"]
+        );
+    }
+    Ok(())
+}
+
+/// 1.1.16: cooperative matches played to their decision: agreeing records count without a winner or a rating
+/// (`coop.match`), a record that contradicts the others is never the result (`coop.disagreement`), a host whose game vanished leaves no
+/// record and the match is void (`coop.host-left`), and a guest whose game vanished does not undo the record of those
+/// who stayed (`coop.guest-left`). Each decision is the declared policy's, by the cooperative procedure.
+async fn coop_play(c: &mut Ctx, id: &str) -> R {
+    let (source, min) = coop_source(c).await?;
+    let n = if id == "coop.match" { min } else { min.max(2) };
+    let who = fresh(c, n).await?;
+    declare_coop(c, &who, true).await?;
+    let views = c.make_match(&who, &source).await?;
+    check_coop_match(&views)?;
+    let host_first = |s: usize, sim: &Sim| sim.seats[s].role == Role::Host;
+    let guest = |s: usize, sim: &Sim| sim.seats.iter().position(|x| x.role != Role::Host) == Some(s);
+    type CoopPlan<'a> = Box<dyn Fn(usize, &Sim) -> Play + 'a>;
+    let plan: CoopPlan = match id {
+        "coop.disagreement" => Box::new(|s, sim| if guest(s, sim) { Play::Cheat } else { Play::Honest }),
+        "coop.host-left" => Box::new(|s, sim| if host_first(s, sim) { Play::Crashed } else { Play::Lost }),
+        "coop.guest-left" => Box::new(|s, sim| if guest(s, sim) { Play::Crashed } else { Play::Honest }),
+        _ => Box::new(|_, _| Play::Honest),
+    };
+    let (m, expected) = c.play(&who, &views, &*plan).await?;
+    let o = &m["outcome"];
+    check!(
+        o["winner"].is_null() && o["rated"] == false && o["record"].is_null(),
+        "a cooperative match has no winner, no rating and no record of two teams: {}",
+        compact(o)
+    );
+    check!(o.get("forfeit").is_none(), "a forfeit in a cooperative match");
+    check!(
+        o["rating_changes"].as_array().is_none_or(Vec::is_empty),
+        "a cooperative match changed a rating"
+    );
+    match id {
+        "coop.match" => check!(
+            m["state"] == "completed",
+            "agreeing cooperative records are not counted"
+        ),
+        "coop.host-left" => {
+            check!(
+                m["state"] == "void" && o.get("coop").is_none(),
+                "{id}: the match is {} with decision {}",
+                m["state"],
+                o["decision"]
+            )
+        }
+        // Void between two players; with more, a majority may count, and then for the honest record.
+        "coop.disagreement" => {
+            let honest = Sim::from_match(&views[0]).map(|sim| sim.honest_coop().0);
+            check!(
+                m["state"] == "void" || (who.len() > 2 && o["coop"]["cleared"].as_bool() == honest),
+                "{id}: the match is {} with decision {} and outcome.coop {}",
+                m["state"],
+                o["decision"],
+                compact(&o["coop"])
+            )
+        }
+        _ => {}
+    }
+    if let Some(r) = expected.as_ref().and_then(|d| d.coop.as_ref()) {
+        let k = &o["coop"];
+        check!(
+            k["cleared"] == r.cleared()
+                && k["outcome"] == r.shared.outcome.as_str()
+                && k["waves_reached"] == r.shared.waves_reached
+                && k["difficulty"] == r.shared.difficulty,
+            "outcome.coop {} is not the agreed record",
+            compact(k)
+        );
+        check!(
+            k["waves"]
+                .as_array()
+                .is_some_and(|w| w.len() as i64 == r.shared.waves_reached)
+                && k["players"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().all(|x| x["user_id"].is_string())),
+            "outcome.coop waves / players"
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 1.1: capabilities, activities, series
@@ -4747,6 +5159,8 @@ async fn spectators_room(c: &mut Ctx) -> R {
             stage: sim.stage.clone(),
             rated: views[0]["rules"]["rated"] == true,
             loadout: None,
+            format: Format::Versus,
+            difficulty: None,
             seats: sim
                 .seats
                 .iter()

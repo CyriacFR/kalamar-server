@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Kalamar community protocol
   version: "1.1"
-  summary: 'HTTPS API between a launcher and a community service, protocol 1.1, revision 1.1.15 (additive over 1.0).'
+  summary: 'HTTPS API between a launcher and a community service, protocol 1.1, revision 1.1.16 (additive over 1.0).'
   description: >-
     Machine-readable form of api.md and of the 1.1 documents (activities.md, series.md, match-contract-2.md,
     presentation.md, operators.md, extending.md, draft.md, spectators.md, leaving.md, relay.md); when they differ, those documents win and the difference is a bug.
@@ -3397,8 +3397,8 @@ components:
       examples: [alpha, bravo]
     TeamSizes:
       type: array
-      description: 'Team sizes `[alpha, bravo]`.'
-      items: {type: integer, minimum: 1}
+      description: 'Team sizes `[alpha, bravo]`. 1.1.16: `[n, 0]` for a cooperative match, room or queue (one team).'
+      items: {type: integer, minimum: 0}
       minItems: 2
       maxItems: 2
       examples: [[4, 4]]
@@ -3577,7 +3577,7 @@ components:
       description: 'Declared optional areas (overview.md section 2); open, unknown ids are ignored.'
       items:
         type: string
-        examples: [rooms, queues, parties, friends, presence, ratings, leaderboards, stats, moderation, test-clock, activities, series, badges, profiles, population]
+        examples: [rooms, queues, parties, friends, presence, ratings, leaderboards, stats, moderation, test-clock, activities, series, badges, profiles, population, coop]
     Operator:
       type: object
       required: [name, contact]
@@ -3950,6 +3950,34 @@ components:
           description: '`null` (room matches are unrated) or a ladder id.'
         invites: {type: boolean}
         idle_close_s: {type: number, minimum: 0}
+        coop:
+          type: object
+          description: '1.1.16, optional: cooperative rooms (api.md Cooperative matches, Declarations): rooms of one team of `players.min` to `players.max` against the game, created with `options.format: coop`. Absent: none.'
+          required: [format, modes, players, options, result_policy]
+          properties:
+            format: {type: string, examples: [coop]}
+            modes:
+              type: array
+              description: 'The mode ids played as cooperative matches; the first is the default.'
+              items: {$ref: '#/components/schemas/GameIdentifier'}
+            players:
+              type: object
+              required: [min, max]
+              properties:
+                min: {type: integer, minimum: 2, maximum: 4}
+                max: {type: integer, minimum: 2, maximum: 4}
+            options:
+              type: array
+              description: 'Fields of the creation form of a cooperative room; keys `mode`, `stage`, `difficulty` (an integer field with `choices`, `null` for the level of the game) and `password` are reserved.'
+              items: {$ref: '#/components/schemas/Field'}
+            result_policy:
+              type: string
+              description: 'Id of a result policy.'
+            requires:
+              type: array
+              description: 'The `missing` items a launcher must not have to create or join one.'
+              items: {type: string}
+              examples: [['launcher:coop', 'contract:2']]
     Penalties:
       type: object
       description: 'Queue penalty declaration (api.md Queues, Penalties).'
@@ -4194,6 +4222,11 @@ components:
               description: '1.1.7: versions of the spectator seat the launcher runs (spectators.md section 2); absent: never seated, never in a match with spectators.'
               items: {type: integer, minimum: 1}
               examples: [[1]]
+            coop:
+              type: array
+              description: '1.1.16: versions of the cooperative match the launcher runs (api.md Cooperative matches); absent: never seated in one.'
+              items: {type: integer, minimum: 1}
+              examples: [[1]]
             relay_rtt_ms:
               type: object
               maxProperties: 16
@@ -4246,7 +4279,7 @@ components:
           description: 'Open; unknown items are shown as text.'
           items:
             type: string
-            examples: ['contract:2', 'rule_key:stage', rounds, 'players:8', 'per_team:4', uneven_teams, spectators, 'loadout:weapon', 'mode:<mode id>', 'stage:<stage id>', 'launcher:draft', 'launcher:spectate', 'spectators:2', 'spectator_mode:<mode id>', spectator_host, 'game_version:12.0.1']
+            examples: ['contract:2', 'rule_key:stage', rounds, 'players:8', 'per_team:4', uneven_teams, spectators, 'loadout:weapon', 'mode:<mode id>', 'stage:<stage id>', 'launcher:draft', 'launcher:spectate', 'spectators:2', 'spectator_mode:<mode id>', spectator_host, 'game_version:12.0.1', 'launcher:coop']
     State:
       type: object
       description: 'Snapshot of everything live; members exist only for declared areas (api.md Account, GET /v1/state).'
@@ -4406,6 +4439,15 @@ components:
         password:
           type: [string, 'null']
           description: 'Requests only, never returned; `null` in PATCH removes it.'
+        format:
+          type: string
+          description: '1.1.16, optional: `coop` for a cooperative room (one team; `teams` is then `[most players, 0]`), on a server whose room declaration has `coop`; absent for a room of two teams. A room keeps its format.'
+          examples: [coop]
+        difficulty:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 1000
+          description: '1.1.16, cooperative rooms: one of the declared levels, or `null` for the level of the game.'
     Room:
       type: object
       description: 'A private room (api.md Private rooms, Room object).'
@@ -4432,6 +4474,12 @@ components:
           description: 'The running match while `in_match`.'
         created_at: {type: string, format: date-time}
         closes_at: {type: string, format: date-time}
+        players:
+          type: object
+          description: '1.1.16, cooperative rooms only: the fewest and the most players of the match of the room.'
+          properties:
+            min: {type: integer}
+            max: {type: integer}
     RoomMember:
       type: object
       required: [user, team, ready, joined_at]
@@ -4556,6 +4604,19 @@ components:
         draft:
           description: '1.1.6, area `draft`: the draft of the queue matches, or `null`.'
           oneOf: [{$ref: '#/components/schemas/DraftDeclaration'}, {type: 'null'}]
+        format:
+          type: string
+          description: '1.1.16, optional: `coop` for a queue of cooperative matches (one team: `teams` is `[players.max, 0]`, `min_teams` `[players.min, 0]`, never rated); absent for a queue of two teams. Open: a launcher does not offer a queue whose format it does not know.'
+          examples: [coop]
+        players:
+          type: object
+          description: '1.1.16, cooperative queues: the fewest and the most players of a match.'
+          properties:
+            min: {type: integer, minimum: 2, maximum: 4}
+            max: {type: integer, minimum: 2, maximum: 4}
+        difficulty:
+          type: [integer, 'null']
+          description: '1.1.16, cooperative queues: the difficulty level of the matches, or `null` for the level of the game.'
     PoolEntry:
       type: object
       required: [mode, stage]
@@ -4939,6 +5000,15 @@ components:
         loadout:
           $ref: '#/components/schemas/Loadout'
           description: '1.1, optional: weapon and gear constraints the launcher applies (match-contract-2.md section 5).'
+        format:
+          type: string
+          description: '1.1.16, optional: `coop` for a cooperative match: one team (`teams` is `[n, 0]`, every participant in `alpha`), a `game.rules` without `teams=`, no winner, never rated (api.md Cooperative matches). Absent for a match of two teams. Open: a launcher refuses a match whose format it does not know with `launcher-incompatible`.'
+          examples: [coop]
+        difficulty:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          description: '1.1.16, optional, cooperative matches: the difficulty level the server set (the `hazard` key of `game.rules`); absent: the level of the game.'
     Loadout:
       type: object
       description: '1.1: loadout constraints; `players` (by member name) take precedence over `teams` over `all`; honor-based, not verifiable (match-contract-2.md section 5).'
@@ -5226,6 +5296,9 @@ components:
                     examples: [turf_permille, paint_points, paint, kills, assists, deaths, specials, weapon]
                   team: {type: string, examples: [alpha, bravo]}
                   user_id: {type: [string, 'null']}
+                  wave:
+                    type: integer
+                    description: '1.1.16: the wave (from 1) of a counter of a wave of a cooperative record.'
                   values:
                     type: array
                     minItems: 2
@@ -5259,6 +5332,62 @@ components:
         rematch_id:
           $ref: '#/components/schemas/NullableId'
           description: 'The match created by a `rematch` policy.'
+        coop:
+          $ref: '#/components/schemas/OutcomeCoop'
+          description: '1.1.16: the accepted record of a counted cooperative match; `winner` and `record` are then `null`.'
+    OutcomeCoop:
+      type: object
+      description: '1.1.16: the accepted record of a cooperative match (api.md Cooperative matches). Waves and players also carry the opaque counters of the game as integer members under the names of the game, and players their lists of identifiers as arrays of strings.'
+      required: [cleared, outcome, mode, stage_id, stage_scene, difficulty, waves_reached, waves, players]
+      properties:
+        cleared:
+          type: boolean
+          description: 'The team beat the game.'
+        outcome: {type: string, examples: [cleared, failed]}
+        result_code:
+          type: integer
+          description: 'Optional: the code of the game for the result of the match, when the record has one (compared exactly between reports).'
+        mode: {$ref: '#/components/schemas/GameIdentifier'}
+        stage_id: {type: integer}
+        stage_scene: {type: string}
+        difficulty:
+          type: integer
+          description: 'The difficulty level the match was played at.'
+        waves_reached: {type: integer, minimum: 1, maximum: 16}
+        end_utc: {type: [integer, 'null']}
+        members_at_start:
+          type: integer
+          minimum: 0
+          maximum: 16
+          description: 'Optional: the other members of the game session that the game whose report is the record heard when the match began.'
+        members_at_end:
+          type: integer
+          minimum: 0
+          maximum: 16
+          description: 'Optional: the same when its record came; fewer than `members_at_start`: the game of a member went away during the match (the record does not mark who).'
+        waves:
+          type: array
+          items:
+            type: object
+            required: [wave, quota, delivered]
+            properties:
+              wave: {type: integer, minimum: 1}
+              quota: {type: integer, minimum: 0}
+              delivered: {type: integer, minimum: 0}
+              result_code:
+                type: integer
+                description: 'Optional: the code of the game for the result of the wave.'
+            additionalProperties: {type: integer}
+        players:
+          type: array
+          items:
+            type: object
+            required: [user_id, name, disconnected]
+            properties:
+              user_id: {type: [string, 'null']}
+              name: {$ref: '#/components/schemas/MemberName'}
+              disconnected: {type: boolean}
+            additionalProperties: true
     OutcomeRecord:
       type: object
       description: 'The accepted record: the shared fields of the result file under their own names, plus `end_utc`, the `alpha` and `bravo` teams only, and `user_id` on each player (api.md Matches, Outcome object). 1.1.8: one agreeing report as written, the one closest to the others (`stats_check.record_from`).'
@@ -5395,11 +5524,71 @@ components:
         - title: Unrecognized report
           type: object
     ResultFile:
-      description: 'The result file of the game: a record, a version 1 error, or a version 2 `aborted` file (match-contract.md section 4, match-contract-2.md section 7).'
+      description: 'The result file of the game: a record, a version 1 error, a version 2 `aborted` file (match-contract.md section 4, match-contract-2.md section 7), or 1.1.16 the record of a cooperative match (match-contract-2.md section 8).'
       oneOf:
         - $ref: '#/components/schemas/ResultRecord'
         - $ref: '#/components/schemas/ResultError'
         - $ref: '#/components/schemas/ResultAborted'
+        - $ref: '#/components/schemas/ResultCoopRecord'
+    ResultCoopRecord:
+      type: object
+      description: '1.1.16: the result file of a cooperative match that went to its end (match-contract-2.md section 8). It has no `rule`, `win_team`, `winner`, `teams` or `battle_frames`. Other integer members of a wave or of a player are the counters of the game, kept and compared, never interpreted.'
+      required: [version, match_id, role, mode, outcome, stage_id, stage_scene, hazard, waves_reached, waves, players]
+      properties:
+        version: {const: 2}
+        match_id: {type: string}
+        role: {type: string, examples: [host, join]}
+        seat: {type: string, examples: [player]}
+        mode: {$ref: '#/components/schemas/GameIdentifier'}
+        outcome:
+          type: string
+          description: '`cleared` (the team beat the game) or `failed`.'
+          examples: [cleared, failed]
+        stage_id: {type: integer}
+        stage_scene: {type: string, maxLength: 64}
+        hazard:
+          type: integer
+          minimum: 0
+          maximum: 1000
+          description: 'The difficulty level the match was played at.'
+        end_utc: {type: integer}
+        result_code:
+          type: integer
+          description: 'Optional: the code of the game for the result of the match; a shared field, compared exactly.'
+        members_at_start:
+          type: integer
+          description: 'Optional, not a shared field: the other members of the session this game heard when the match began.'
+        members_at_end:
+          type: integer
+          description: 'Optional, not a shared field: the same when the record came.'
+        waves_reached: {type: integer, minimum: 1, maximum: 16}
+        waves:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required: [wave, quota, delivered]
+            properties:
+              wave: {type: integer, minimum: 1}
+              quota: {type: integer, minimum: 0, maximum: 9999999}
+              delivered: {type: integer, minimum: 0, maximum: 9999999}
+              result_code:
+                type: integer
+                description: 'Optional: the code of the game for the result of the wave; a shared field, compared exactly.'
+        players:
+          type: array
+          minItems: 2
+          maxItems: 4
+          items:
+            type: object
+            required: [name, disconnected]
+            properties:
+              name: {$ref: '#/components/schemas/MemberName'}
+              self: {type: boolean}
+              disconnected: {type: boolean}
+        settings_ok:
+          type: boolean
+          description: 'Host only: the room took the stage and the difficulty level asked for.'
     ResultRecord:
       type: object
       description: 'Result file holding the record of the match, version 1 or 2 (`outcome` `completed`); ranges and `settings_ok` are the checks V1 to V10 of api.md Result decision and match-contract-2.md section 7.'
@@ -5786,7 +5975,7 @@ components:
           description: 'The stage played.'
         stats:
           type: [object, 'null']
-          description: 'The line of the player in the accepted record; `null` when void.'
+          description: 'The line of the player in the accepted record; `null` when void, and 1.1.16 for a cooperative match (see `coop`).'
           required: [paint, kills, assists, deaths, specials, disconnected]
           properties:
             paint: {type: integer}
@@ -5808,6 +5997,14 @@ components:
                 type: object
                 properties:
                   user_id: {type: [string, 'null']}
+        coop:
+          type: object
+          description: '1.1.16, optional: present for a counted cooperative match: what the team did, and the entry of the player in the record (`stats`: its counters under the names of the game).'
+          properties:
+            cleared: {type: boolean}
+            waves_reached: {type: integer}
+            difficulty: {type: integer}
+            stats: {type: object}
     HistoryRules:
       type: object
       description: 'The rules of a history entry: a subset of MatchRules.'
@@ -5818,6 +6015,9 @@ components:
         stage: {type: [string, 'null']}
         rated: {type: boolean}
         ladder: {$ref: '#/components/schemas/NullableId'}
+        format:
+          type: string
+          description: '1.1.16, optional: `coop` for a cooperative match.'
     HistoryPage:
       description: 'A page of match history.'
       allOf:

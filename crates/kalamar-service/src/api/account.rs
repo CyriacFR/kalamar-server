@@ -261,6 +261,9 @@ pub struct GameCaps {
     /// 1.1.9 `launcher.relay_rtt_ms`: the round trip the launcher measured to each relay of `meta.relays`, by relay
     /// id, in milliseconds (`None`: the relay did not answer). Used to choose the relay of a match.
     pub relay_rtt: std::collections::BTreeMap<String, Option<u32>>,
+    /// 1.1.16 `launcher.coop`: the versions of the cooperative match the launcher runs (empty: none; such a player is
+    /// never seated in one).
+    pub coop: Vec<u32>,
 }
 
 /// 1.1.7: the engine's spectators, as the launcher declared them from the engine's own list.
@@ -278,6 +281,8 @@ pub struct SpectatorCaps {
 
 /// The version of the spectator seat this server assigns (`launcher.spectate`).
 pub const SPECTATE_VERSION: u32 = 1;
+/// 1.1.16: the version of the cooperative match this server assigns (`launcher.coop`).
+pub const COOP_VERSION: u32 = 1;
 
 impl GameCaps {
     /// A declaration as stored by [`put_game`]: [`GameCaps::from_json`] and the game version kept with it (checked
@@ -392,6 +397,7 @@ impl GameCaps {
                     (k.clone(), bounded)
                 })
                 .collect(),
+            coop: versions(v.pointer("/launcher/coop")),
         })
     }
     pub fn to_json(&self) -> Value {
@@ -402,7 +408,8 @@ impl GameCaps {
                           "rounds_faster": self.rounds_faster, "stage_list": self.stage_list,
                           "spectator_seats": self.spectator_seats.as_ref().map(|s| json!({"max": s.max, "modes": s.modes,
                               "verified_modes": s.verified_modes, "host": s.host}))},
-               "launcher": {"draft": self.draft, "spectate": self.spectate, "relay_rtt_ms": self.relay_rtt}})
+               "launcher": {"draft": self.draft, "spectate": self.spectate, "relay_rtt_ms": self.relay_rtt,
+                            "coop": self.coop}})
     }
     /// 1.1.7: what this game lacks to take part in a match with `spectators` spectators in `mode` (as a player or a
     /// spectator; `spectator_host`: it would host from the stands). Empty: nothing. Items of `incompatible_game`.
@@ -438,6 +445,19 @@ impl GameCaps {
         }
         out
     }
+    /// 1.1.16: what this launcher lacks to play a cooperative match. Empty: nothing. Items of `incompatible_game`:
+    /// `launcher:coop` (it does not declare the cooperative match) and `contract:2` (every participant of such a match
+    /// gets the rules, which contract 1 gives the host only).
+    pub fn coop_missing(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.coop.contains(&COOP_VERSION) {
+            out.push("launcher:coop".to_string());
+        }
+        if !self.contract_versions.contains(&2) {
+            out.push("contract:2".to_string());
+        }
+        out
+    }
     /// The launcher shows draft screens of version 1 (`draft.md`).
     pub fn drafts(&self) -> bool {
         self.draft.contains(&crate::draft::VERSION)
@@ -450,10 +470,29 @@ impl GameCaps {
     }
     /// Whether this game can run a match of `players` in `mode` with `stage`. Unknown capabilities are assumed.
     pub fn can_run(&self, players: usize, mode: &str, stage: Option<&str>) -> bool {
-        self.max_players.is_none_or(|m| players <= m)
-            && self.modes.as_ref().is_none_or(|m| m.iter().any(|x| x == mode))
-            && stage
-                .is_none_or(|s| self.can_select_stage && self.stages.as_ref().is_none_or(|l| l.iter().any(|x| x == s)))
+        self.run_missing(players, mode, stage).is_empty()
+    }
+    /// What this game lacks to run a match of `players` in `mode` with `stage` (empty: nothing; [`can_run`] says the
+    /// same): the items of `incompatible_game` `players:<n>` (more than its `max_players`), `mode:<id>` (not among its
+    /// `modes`), `rule_key:stage` (it cannot be told a stage) and `stage:<id>` (not among its `stages`).
+    ///
+    /// [`can_run`]: GameCaps::can_run
+    pub fn run_missing(&self, players: usize, mode: &str, stage: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.max_players.is_some_and(|m| players > m) {
+            out.push(format!("players:{players}"));
+        }
+        if self.modes.as_ref().is_some_and(|m| !m.iter().any(|x| x == mode)) {
+            out.push(format!("mode:{mode}"));
+        }
+        if let Some(s) = stage {
+            if !self.can_select_stage {
+                out.push("rule_key:stage".to_string());
+            } else if self.stages.as_ref().is_some_and(|l| !l.iter().any(|x| x == s)) {
+                out.push(format!("stage:{s}"));
+            }
+        }
+        out
     }
 }
 

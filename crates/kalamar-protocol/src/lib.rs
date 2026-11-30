@@ -8,6 +8,7 @@
 
 pub mod build;
 pub mod contract;
+pub mod coop;
 pub mod decision;
 pub mod policy;
 

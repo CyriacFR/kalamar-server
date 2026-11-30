@@ -114,3 +114,31 @@ away too); with more players the others' games may play on and record the match,
 | A departure early in the match | the same as any departure | a departure while the stage loads is never a forfeit (the offense only) |
 | The leaver | the queue offense `left` (configurable: `penalties.counted`) | keep `left` counted; crashes are not counted |
 | Replacing a player | not possible: the game cannot let anyone in after the start | — |
+
+## 6. Cooperative matches (1.1.16)
+
+A [cooperative match](api.md#cooperative-matches-1116) has one team against the game: when a player leaves, there is
+nobody to win by it.
+
+**No forfeit.** Section 4 does not apply, whatever the policy's `leave`: a departure in play (`left-by-player` with
+`in_play: true`) is read as any error report. `disconnect: forfeit` does not apply either. A match of two players
+that one left is **not** decided `grace_s` after the departure: the game of the player who stayed may play on and
+record the match, so its report is waited for, up to the result deadline.
+
+**The offense.** Unchanged, since it never depended on the other team: in a **queue** match, a player whose own
+report is `left-by-player` or `launcher-cancelled` gets the offense `left` at the decision and is held until then
+(section 3 does not free it). A crash or a lost connection is never an offense. Room matches have none.
+
+**What the game does, and what is decided** ([match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116)):
+
+| Case | Decision |
+|---|---|
+| the host leaves or its game vanishes | the guests' games stop with `connection-lost` and no game writes a record: void (`aborted`), nobody loses; the host has the offense `left` if it left a queue match by itself |
+| a guest leaves or its game vanishes, its launcher reports it (`left-by-player`, `connection-lost`, `launcher-crashed`), and its status had reached `in-match` | the host's game plays on and records the match with every participant in it; that record **counts** once another participant reported it: the error is explained and left out of the count ([api.md](api.md#the-decision)); the one who left has the team's result |
+| a guest's computer went down: nothing comes from it | the others' record counts when the policy's quorum is met without it: with `silence: consent_after_play` its silence consents once its status reached `in-match` (decided `grace_s` after the first result, or at the result deadline); else it is one voice missing |
+| a guest reports an error that says the match never began for it (a code before the match), or failed before its status reached `in-match`, while the others report a record that lists it | void (`disagreement`): the reports contradict each other |
+| the remaining players disagree on the record | the policy's `disagreement`: a majority, or void |
+| everyone leaves | void |
+
+A counted match gives every participant, the one who left too, the same history entry: `result: "none"` and the
+team's `coop` result. Section 3 (free after the report) applies as in any match.

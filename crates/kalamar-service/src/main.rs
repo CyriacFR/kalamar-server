@@ -111,7 +111,7 @@ fn main() -> ExitCode {
                 "{}: OK ({} queues, features: {}; logins: {})",
                 cli.config.display(),
                 cfg.queues.len(),
-                cfg.features.declared().join(", "),
+                cfg.declared_features().join(", "),
                 logins.join(", ")
             );
             ExitCode::SUCCESS

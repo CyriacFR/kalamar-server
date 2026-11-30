@@ -97,6 +97,33 @@ pub fn form(cands: &[Cand], p: &Params<'_>, now: i64) -> Option<Formed> {
     None
 }
 
+/// 1.1.16: forms at most one cooperative match (one team of `min` to `max` players, no rating): the oldest ticket
+/// anchors, the other tickets join it in order of age while they fit (parties stay together), and the match starts at
+/// once with `max` players, or with at least `min` once the anchor waited `shrink_after_s` (0 or less: at once). When
+/// the oldest ticket cannot start, the next one anchors. The tickets picked (indices), the anchor first.
+pub fn form_coop(cands: &[Cand], min: usize, max: usize, shrink_after_s: i64, now: i64) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by_key(|&i| (cands[i].created_at, i));
+    for &anchor in &order {
+        if cands[anchor].size > max {
+            continue;
+        }
+        let mut picked = vec![anchor];
+        let mut total = cands[anchor].size;
+        for &i in &order {
+            if i != anchor && total + cands[i].size <= max {
+                picked.push(i);
+                total += cands[i].size;
+            }
+        }
+        let waited = now - cands[anchor].created_at;
+        if total == max || (total >= min && (shrink_after_s <= 0 || waited >= shrink_after_s)) {
+            return Some(picked);
+        }
+    }
+    None
+}
+
 /// Depth-first search over `pool` (closest first) for a set including `anchor` that fills `ta + tb` and splits.
 fn search(cands: &[Cand], pool: &[usize], anchor: usize, ta: usize, tb: usize, center: f64) -> Option<Formed> {
     let need = ta + tb;
@@ -199,6 +226,34 @@ mod tests {
             search,
             center: 1500.0,
         }
+    }
+
+    #[test]
+    fn a_cooperative_team_fills_by_age_and_starts_full_or_after_the_wait() {
+        // Four alone: full at once, the four oldest, the anchor first; ratings play no part.
+        let solo = vec![
+            c(1, 900.0, 3),
+            c(1, 2900.0, 0),
+            c(1, 1500.0, 1),
+            c(1, 1500.0, 2),
+            c(1, 1500.0, 4),
+        ];
+        assert_eq!(form_coop(&solo, 2, 4, 60, 5), Some(vec![1, 2, 3, 0]));
+        // Fewer than the most: only once the oldest waited, and never below the fewest.
+        assert_eq!(form_coop(&solo[..3], 2, 4, 60, 59), None);
+        assert_eq!(form_coop(&solo[..3], 2, 4, 60, 60), Some(vec![1, 2, 0]));
+        assert_eq!(form_coop(&solo[..1], 2, 4, 60, 10_000), None);
+        assert_eq!(form_coop(&solo[..2], 2, 4, 0, 5), Some(vec![1, 0]));
+        // Parties stay together: a party of three takes one more player, not a party of two; two parties of two
+        // fill a team that the older party of three could not.
+        let parties = vec![c(3, 1500.0, 0), c(2, 1500.0, 1), c(2, 1500.0, 2)];
+        assert_eq!(form_coop(&parties, 2, 4, 60, 3), Some(vec![1, 2]));
+        let mixed = vec![c(3, 1500.0, 0), c(2, 1500.0, 1), c(1, 1500.0, 2)];
+        assert_eq!(form_coop(&mixed, 2, 4, 60, 3), Some(vec![0, 2]));
+        // A party alone is a team once it waited; a party larger than the team never plays.
+        assert_eq!(form_coop(&parties[..1], 2, 4, 60, 60), Some(vec![0]));
+        assert_eq!(form_coop(&[c(5, 1500.0, 0)], 2, 4, 0, 99), None);
+        assert_eq!(form_coop(&[], 2, 4, 0, 99), None);
     }
 
     #[test]

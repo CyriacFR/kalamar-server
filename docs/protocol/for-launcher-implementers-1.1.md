@@ -166,6 +166,38 @@ everything that leads to a match.
     as "this server plays version `<version>` of the game"; when `meta.game.version` differs from the version the
     launcher runs, say so on the server's page before the player tries anything.
 
+## May: cooperative matches (1.1.16, [api.md](api.md#cooperative-matches-1116))
+
+Nothing here is needed: a launcher that declares nothing of it is never seated in a cooperative match, sees a
+cooperative queue as not eligible, and is offered no cooperative room. To play them:
+
+47. Declare `"launcher": {"coop": [1]}` in `PUT /v1/me/game`, with contract version 2 in `contracts`, only when the
+    engine runs the cooperative match of [match-contract-2.md](match-contract-2.md#8-cooperative-matches-1116) on
+    this game version; list the game's mode for it in `modes`. A stage chosen for such a match is checked against
+    `stages` like any match's: list the cooperative stages there when the launcher knows them. When it cannot know
+    them, leave them out: the player then plays the cooperative matches whose stage is unset (the game's draw), and
+    a room with a chosen stage refuses to start naming `stage:<stage id>`.
+48. Rooms: when meta has `rooms.coop`, offer "cooperative room" beside the room of two teams, draw its form from
+    `rooms.coop.options` and create it with `options.format: "coop"`. In a room whose `options.format` is `coop`,
+    show one team (`players.min` to `players.max` members, no team change, no stands) and its `difficulty`. The
+    levels offered are the operator's (the server only bounds them to 1 to 1000): a level the game's room does not
+    have ends at the host with the game's error `rules-not-applied`, which is reported like any engine error.
+49. Queues: a queue whose `format` is `coop` has one team of `players.min` to `players.max`; show `difficulty` when
+    it is not `null`, and no rating. A queue with a `format` the launcher does not know is not offered.
+50. The match: when `rules.format` is `coop`, give `game.rules` to the game of **every** participant as it is (it has
+    no `teams=` key), show one team and no opponent, and upload the result file as it is, as for any match. A
+    `rules.format` the launcher does not know is refused with `launcher-incompatible`.
+51. The result: `outcome.winner` is `null` and `outcome.record` too; read `outcome.coop` (`cleared`, `waves_reached`,
+    `difficulty`, the waves' `quota` and `delivered`). The other numbers of a wave or a player are the game's own
+    counters under the game's names: show the ones the launcher knows from the game, skip the others.
+    `members_at_end` below `members_at_start` says that a member's game went away during the match (the record
+    does not mark who). In the history, such a match has `result: "none"`, `stats: null` and `coop`.
+52. Show the `missing` item `launcher:coop` of `incompatible_game`, and the queue requirement `coop`, as "the launcher
+    or the game cannot play cooperative matches" (a game version without them makes a launcher declare nothing).
+    A refused room start lists every member who cannot play in `details.players[]`, each with all its `missing`
+    items (`launcher:coop`, `contract:2`, `mode:<id>`, `stage:<id>`, `rule_key:stage`, `players:<n>`): say who lacks
+    what.
+
 ## Never
 
 Execute anything from a server, load an image or a URL by itself, disable TLS, let the game contact anything but the

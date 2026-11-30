@@ -26,6 +26,9 @@ pub enum Play {
     /// 1.1.12: a cheater: plays, then uploads a record where its own team won and every player of the other team is
     /// `disconnected` (a forgery that must not win a rated match against an honest error report).
     Forge,
+    /// 1.1.16: its game reached the match, then lost the session (the host's game vanished): it uploads the error
+    /// `connection-lost` and no record.
+    Lost,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +47,10 @@ pub struct Sim {
     pub loadout: Option<Value>,
     pub seats: Vec<SimSeat>,
     pub seed: u64,
+    /// 1.1.16: a cooperative match (`rules.format: "coop"`): the game writes the cooperative record.
+    pub coop: bool,
+    /// 1.1.16: the difficulty level the server set (`rules.difficulty`); the game's own (100 here) without one.
+    pub difficulty: Option<i64>,
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -79,6 +86,76 @@ impl Sim {
             loadout: m["rules"].get("loadout").cloned().filter(|v| !v.is_null()),
             seats: seats?,
             seed,
+            coop: m["rules"]["format"] == kalamar_protocol::coop::FORMAT,
+            difficulty: m["rules"]["difficulty"].as_i64(),
+        })
+    }
+
+    /// 1.1.16: whether the team of an honest cooperative match clears it, and the waves it reaches, from the seed.
+    pub fn honest_coop(&self) -> (bool, usize) {
+        let r = mix(self.seed ^ 0x636f_6f70);
+        if r.is_multiple_of(2) {
+            (true, 3)
+        } else {
+            (false, 1 + (r >> 8) as usize % 3)
+        }
+    }
+
+    /// 1.1.16: the result file the game of `seat` writes for a cooperative match (`api.md`, "Cooperative matches"):
+    /// version 2, an outcome instead of a winner, the waves and one entry per player; no `rule`, `win_team`, `winner`,
+    /// `teams` or `battle_frames`. A member whose game vanished stays in the record, not marked (as the real game
+    /// does). `Cheat` claims the other outcome.
+    fn coop_result(&self, seat: usize, plays: &[Play]) -> Value {
+        let s = &self.seats[seat];
+        let (mut cleared, waves) = self.honest_coop();
+        if plays[seat] == Play::Cheat {
+            cleared = !cleared;
+        }
+        let difficulty = self.difficulty.unwrap_or(100);
+        let stage = self.stage.clone().unwrap_or_else(|| "Stage_Sim01".into());
+        let self_index = if plays[seat] == Play::WrongSelf {
+            (seat + 1) % self.seats.len()
+        } else {
+            seat
+        };
+        let waves_v: Vec<Value> = (1..=waves)
+            .map(|w| {
+                let r = mix(self.seed ^ (0x1000 + w as u64));
+                let quota = 8 + 2 * w as i64;
+                let last_failed = !cleared && w == waves;
+                let delivered = if last_failed {
+                    (r % quota as u64) as i64
+                } else {
+                    quota + (r % 6) as i64
+                };
+                json!({"wave": w, "level": r % 3, "event": (r >> 4) % 5, "quota": quota, "delivered": delivered,
+                       "appeared": delivered + 4, "result_code": if last_failed { 4 } else { 1 }, "result_name": "sim"})
+            })
+            .collect();
+        let players: Vec<Value> = self
+            .seats
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let r = mix(self.seed ^ (i as u64 + 1));
+                json!({"name": x.member_name, "self": i == self_index, "carried": r % 30, "helped": (r >> 8) % 9,
+                       "collected": 200 + (r >> 16) % 900, "defeated": (r >> 28) % 20, "special": 70 + (r >> 36) % 9,
+                       "disconnected": false, "weapons": [1000 + (r >> 40) % 50]})
+            })
+            .collect();
+        json!({
+            "version": 2, "match_id": self.game_match_id, "role": s.role.as_str(), "seat": "player",
+            "seat_asked": "player", "round": 1, "mode": self.mode,
+            "outcome": if cleared { "cleared" } else { "failed" },
+            "result_code": if cleared { 2 } else { 4 }, "result_name": "sim",
+            "stage_id": 1, "stage_scene": stage, "hazard": difficulty, "end_utc": 1_794_346_807,
+            "waves_reached": waves, "waves": waves_v, "players": players,
+            "members_at_start": self.seats.len() - 1,
+            "members_at_end": plays.iter().enumerate().filter(|(i, p)| *i != seat && **p != Play::Crashed).count(),
+            "requested": {"mode": self.mode, "stage": self.stage.clone().unwrap_or_else(|| "random".into()),
+                          "hazard": difficulty},
+            "settings_ok": true,
+            "t0_unix": 1_794_346_556.640 + seat as f64 * 0.032, "timeline_s": self.timeline(seat, true),
         })
     }
 
@@ -215,7 +292,17 @@ impl Sim {
                     "reason": "the game exited with code -1073741819 and no result"}),
                 );
             }
+            Play::Lost => {
+                return Some(
+                    json!({"version": 1, "match_id": self.game_match_id, "role": s.role.as_str(),
+                    "error": "connection-lost", "reason": "the session went silent", "t0_unix": t0,
+                    "timeline_s": self.timeline(seat, false)}),
+                );
+            }
             _ => {}
+        }
+        if self.coop {
+            return Some(self.coop_result(seat, plays));
         }
         let mut disconnected: Vec<bool> = plays.iter().map(|p| *p == Play::Crashed).collect();
         if plays[seat] == Play::Forge {
@@ -318,6 +405,12 @@ impl Sim {
         v.push(st("in-room", "in the room", 33.3, false));
         v.push(st("loading-stage", "loading Stage_Sim01", 50.0, false));
         v.push(st("in-match", "the match is on", 53.8, true));
+        if *play == Play::Lost {
+            let mut e = st("error", "the session went silent", 120.0, true);
+            e["error"] = json!("connection-lost");
+            v.push(e);
+            return v;
+        }
         if matches!(play, Play::Silent { .. } | Play::Crashed) {
             return v;
         }
@@ -347,9 +440,15 @@ mod tests {
             game_match_id: sim.game_match_id.clone(),
             mode: sim.mode.clone(),
             stage: None,
-            rated: true,
+            rated: !sim.coop,
             loadout: None,
             witnesses: Vec::new(),
+            format: if sim.coop {
+                kalamar_protocol::decision::Format::Coop
+            } else {
+                kalamar_protocol::decision::Format::Versus
+            },
+            difficulty: sim.difficulty,
             seats: sim
                 .seats
                 .iter()
@@ -460,5 +559,56 @@ mod tests {
         let d = decide(&Policy::standard(), &spec(&sim, &plays)).unwrap();
         assert_eq!((d.decision, d.stats.flagged), ("agreed", true), "{d:?}");
         assert_ne!(d.stats.record_seat, Some(1), "the report that strays is not the record");
+    }
+
+    fn coop_view(n: usize) -> Value {
+        let names = ["Ana", "Bob", "Cleo", "Dee"];
+        json!({"game": {"match_id": "K7Q2MXA9PL4DZB3W8R6TNY5HCF"},
+               "rules": {"mode": "crew", "stage": null, "format": "coop", "difficulty": 150, "teams": [n, 0]},
+               "participants": (0..n).map(|i| json!({"member_name": names[i], "team": "alpha",
+                   "role": if i == 0 { "host" } else { "join" }})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn a_cooperative_match_writes_the_cooperative_record() {
+        for n in 2..=4 {
+            let sim = Sim::from_match(&coop_view(n)).unwrap();
+            assert!(sim.coop && sim.difficulty == Some(150));
+            let plays = vec![Play::Honest; n];
+            let file = sim.result_for(0, &plays).unwrap();
+            for gone in ["rule", "win_team", "winner", "teams", "battle_frames"] {
+                assert!(file.get(gone).is_none(), "{gone}");
+            }
+            assert_eq!(
+                (file["version"].as_i64(), file["hazard"].as_i64()),
+                (Some(2), Some(150))
+            );
+            let d = decide(&Policy::standard(), &spec(&sim, &plays)).unwrap();
+            assert_eq!(
+                (d.decision, d.agreeing, d.invalid, d.winner, d.rated),
+                ("agreed", n, 0, None, false),
+                "{n}"
+            );
+            let r = d.coop.unwrap();
+            assert_eq!((r.cleared(), r.shared.waves_reached as usize), sim.honest_coop());
+        }
+    }
+
+    #[test]
+    fn cooperative_misbehavior_is_decided_without_a_winner() {
+        let sim = Sim::from_match(&coop_view(2)).unwrap();
+        // One player claims the other outcome.
+        let d = decide(&Policy::standard(), &spec(&sim, &[Play::Honest, Play::Cheat])).unwrap();
+        assert_eq!((d.counted, d.decision), (false, "disagreement"));
+        // The host's game vanished: no record anywhere.
+        let d = decide(&Policy::standard(), &spec(&sim, &[Play::Crashed, Play::Lost])).unwrap();
+        assert_eq!((d.counted, d.decision), (false, "aborted"));
+        // A guest's game vanished: the host's record stands.
+        let d = decide(&Policy::standard(), &spec(&sim, &[Play::Honest, Play::Crashed])).unwrap();
+        assert_eq!((d.counted, d.decision, d.winner), (true, "single", None));
+        // A copied file is refused.
+        let d = decide(&Policy::standard(), &spec(&sim, &[Play::Honest, Play::WrongSelf])).unwrap();
+        assert_eq!(d.invalid, 1);
+        assert!(d.invalid_reasons[1].as_deref().unwrap().starts_with("V6"));
     }
 }

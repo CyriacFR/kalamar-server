@@ -66,8 +66,11 @@ impl<'a> Rule<'a> {
     }
 }
 
+/// 1.1.16: cooperative matches are left out (their rules say `"format":"coop"`): the count stays the one of matches
+/// that can be won, beside the wins.
 const MATCHES_SQL: &str = "SELECT COUNT(*) FROM match_players p JOIN matches m ON m.id = p.match_id
-                           WHERE p.user_id = ?1 AND m.state = 'completed'";
+                           WHERE p.user_id = ?1 AND m.state = 'completed'
+                             AND m.rules NOT LIKE '%\"format\":\"coop\"%'";
 const WINS_SQL: &str = "SELECT COUNT(*) FROM match_players WHERE user_id = ?1 AND result = 'win'";
 
 fn count(core: &Core, sql: &str, user: &str) -> i64 {

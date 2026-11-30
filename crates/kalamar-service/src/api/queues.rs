@@ -14,7 +14,7 @@ use crate::auth::Authed;
 use crate::config::QueueEntry;
 use crate::error::{ApiError, ApiResult};
 use crate::matches::{MatchExtras, NewSeat, create_match};
-use crate::matchmaking::{Cand, Params, Requirement, form};
+use crate::matchmaking::{Cand, Formed, Params, Requirement, form, form_coop};
 use crate::rating::Rating;
 use crate::state::{AppState, Core, LiveMatch, MatchRules, Ticket};
 use crate::util::{new_id, parse_window, random_index, rfc3339, schedule_state};
@@ -112,7 +112,20 @@ fn requirements(core: &Core, q: &QueueEntry, user: &str) -> Vec<(String, Value, 
         out.push(r);
     }
     let caps = crate::api::account::game_caps(core, user);
-    let players = q.teams[0] + q.teams[1];
+    // 1.1.16: a cooperative queue's smallest match is what a game must be able to run.
+    let players = if q.is_coop() {
+        q.coop_players()[0]
+    } else {
+        q.teams[0] + q.teams[1]
+    };
+    // 1.1.16: only a launcher that declares the cooperative match is ever seated in one.
+    if q.is_coop() {
+        out.push((
+            "coop".into(),
+            json!({"en": "A launcher that runs cooperative matches", "fr": "Un lanceur qui sait lancer les matchs coopératifs"}),
+            caps.coop_missing().is_empty(),
+        ));
+    }
     let runnable = current_pool(q, core.now)
         .iter()
         .any(|(m, s)| caps.can_run(players, m, s.as_deref()));
@@ -178,13 +191,19 @@ pub fn queue_json(core: &Core, q: &QueueEntry, user: &str) -> Value {
         .filter(|t| t.queue_id == q.id && t.match_id.is_none())
         .map(|t| t.members.len())
         .sum();
-    json!({
+    // 1.1.16: a cooperative queue has one team: `teams` is `[most, 0]`, `min_teams` `[fewest, 0]`.
+    let coop = q.is_coop().then(|| q.coop_players());
+    let (teams, min_teams) = match coop {
+        Some([min, max]) => ([max, 0], [min, 0]),
+        None => (q.teams, q.min_teams()),
+    };
+    let mut v = json!({
         "id": q.id,
         "name": q.name,
         "description": q.description,
         "order": q.order,
-        "teams": q.teams,
-        "min_teams": q.min_teams(),
+        "teams": teams,
+        "min_teams": min_teams,
         "rated": q.rated,
         "ladder": q.ladder,
         "party": {"min": q.party_min, "max": q.party_max},
@@ -200,7 +219,13 @@ pub fn queue_json(core: &Core, q: &QueueEntry, user: &str) -> Value {
         "draft": crate::draft::queue_member(&core.cfg, q.draft.as_deref()),
         // 1.1.7: places in the stands of the queue's matches, or `null`.
         "spectators": crate::spectate::queue_member(&core.cfg, q.spectators.as_ref()),
-    })
+    });
+    if let Some([min, max]) = coop {
+        v["format"] = json!(kalamar_protocol::coop::FORMAT);
+        v["players"] = json!({"min": min, "max": max});
+        v["difficulty"] = json!(q.difficulty);
+    }
+    v
 }
 
 fn estimate(core: &Core, queue: &str) -> Option<i64> {
@@ -527,6 +552,24 @@ pub fn tick(core: &mut Core) {
                 end_ticket(core, &id, "cancelled");
             }
         }
+        // 1.1.16: a search whose player's launcher no longer declares the cooperative match is never paired.
+        if q.is_coop() {
+            let stale: Vec<String> = core
+                .live
+                .tickets
+                .values()
+                .filter(|t| t.queue_id == q.id && t.match_id.is_none())
+                .filter(|t| {
+                    t.members
+                        .iter()
+                        .any(|u| !crate::api::account::game_caps(core, u).coop_missing().is_empty())
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            for id in stale {
+                end_ticket(core, &id, "cancelled");
+            }
+        }
         let ladder = q.balance_ladder.as_deref().or(q.ladder.as_deref());
         for _ in 0..50 {
             let tickets: Vec<(String, Vec<String>, Option<String>, i64)> = {
@@ -568,7 +611,21 @@ pub fn tick(core: &mut Core) {
                 search: &q.search,
                 center: cfg.rating.initial_rating,
             };
-            let Some(f) = form(&cands, &p, core.now) else { break };
+            // 1.1.16: a cooperative match is one team, filled by age without any rating.
+            let formed = if q.is_coop() {
+                let [min, max] = q.coop_players();
+                form_coop(&cands, min, max, q.shrink_after_s, core.now).map(|picked| {
+                    let n = picked.iter().map(|&i| cands[i].size).sum();
+                    Formed {
+                        alpha: vec![true; picked.len()],
+                        picked,
+                        teams: [n, 0],
+                    }
+                })
+            } else {
+                form(&cands, &p, core.now)
+            };
+            let Some(f) = formed else { break };
             let mut seats = Vec::new();
             for team in [Team::Alpha, Team::Bravo] {
                 for (k, &i) in f.picked.iter().enumerate() {
@@ -656,6 +713,8 @@ pub fn tick(core: &mut Core) {
                 result_policy: q.result_policy.clone(),
                 loadout: q.loadout.clone(),
                 spectators: crate::spectate::rule_of(&cfg, q.spectators.as_ref()),
+                format: q.is_coop().then(|| kalamar_protocol::coop::FORMAT.to_string()),
+                difficulty: q.difficulty.filter(|_| q.is_coop()),
             };
             let host = random_index(seats.len());
             let extras = MatchExtras {

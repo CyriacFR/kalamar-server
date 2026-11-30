@@ -3,7 +3,7 @@
 //! (ratings, offenses, events, the room reopening). Time-based transitions run in [`tick`].
 
 use kalamar_protocol::contract::{build_rules_seated, derive_member_names};
-use kalamar_protocol::decision::{self, Classified, Decision, MatchSpec, Verdict};
+use kalamar_protocol::decision::{self, Decision, MatchSpec, Verdict};
 use kalamar_protocol::policy::{Decider, Leave, Policy, WitnessFrom, WitnessUse};
 use kalamar_protocol::{Role, Team};
 use rusqlite::{OptionalExtension, params};
@@ -129,6 +129,42 @@ pub fn check_game_version<'a>(core: &Core, users: impl IntoIterator<Item = &'a s
     )
 }
 
+/// 1.1.16: every one of `users` can play a cooperative match: its launcher declares it (`launcher.coop`, with
+/// contract 2) and, when `rules` gives them, its game runs that many players in that mode with that stage. Else the
+/// `409 incompatible_game` naming each one who cannot with what it lacks (`missing`: `launcher:coop`, `contract:2`,
+/// `mode:<id>`, `stage:<id>`, `rule_key:stage`, `players:<n>`). A launcher written before 1.1.16 declares nothing of
+/// it and is therefore never seated in such a match. The cause may be the launcher or the game it runs (a game
+/// version without the cooperative match): the text blames neither.
+pub fn check_coop<'a>(
+    core: &Core,
+    users: impl IntoIterator<Item = &'a str>,
+    rules: Option<(usize, &str, Option<&str>)>,
+) -> ApiResult<()> {
+    let players: Vec<Value> = users
+        .into_iter()
+        .filter_map(|u| {
+            let caps = crate::api::account::game_caps(core, u);
+            let mut missing = caps.coop_missing();
+            if let Some((n, mode, stage)) = rules {
+                missing.extend(caps.run_missing(n, mode, stage));
+            }
+            (!missing.is_empty()).then(|| json!({"user_id": u, "missing": missing}))
+        })
+        .collect();
+    if players.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "incompatible_game",
+        "a player's launcher or game cannot play this cooperative match",
+    )
+    .text(
+        "A player's launcher or game cannot play this cooperative match.",
+        "Le lanceur ou le jeu d'un joueur ne peut pas jouer ce match coopératif.",
+    )
+    .details(json!({"players": players})))
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Creates a match from a room start (`pending_accept = false`: state `ready`) or matchmaking (`pending_accept`).
 pub fn create_match(
@@ -148,6 +184,24 @@ pub fn create_match(
         || extras.spectator_host.is_some_and(|k| k >= extras.spectators.len())
     {
         return Err(ApiError::internal("bad match size"));
+    }
+    // 1.1.16: a cooperative match: one team of at most 4, no stands, no draft, no series, never rated; and only
+    // launchers that declare it (checked again here, whatever the origin checked before).
+    if rules.is_coop() {
+        if seats.len() > kalamar_protocol::coop::MAX_PLAYERS
+            || seats.iter().any(|s| s.team != Team::Alpha)
+            || !extras.spectators.is_empty()
+            || extras.draft.is_some()
+            || extras.series.is_some()
+            || rules.rated
+        {
+            return Err(ApiError::internal("bad cooperative match"));
+        }
+        check_coop(core, seats.iter().map(|s| s.user_id.as_str()), None)?;
+        rules.teams = [seats.len(), 0];
+        rules.ladder = None;
+        rules.loadout = None;
+        rules.spectators = None;
     }
     // The relay: the one of the session this match continues (a series), else chosen for its players (spectators
     // have no say: `relays::pick`).
@@ -686,6 +740,15 @@ pub(crate) fn notify_users(core: &mut Core, mid: &str, kind: &str, users: &[Stri
 /// The game's rules string of a match (`match-contract.md`): its players and teams, its mode, its stage; 1.1.7: its
 /// spectators (`<name>:S` after the players, counted in `players=`) and the host's wait for them (`spectators_wait`).
 pub(crate) fn rules_string(m: &LiveMatch) -> String {
+    // 1.1.16: a cooperative match has one team and no `teams=` key (the engine refuses one).
+    if m.rules.is_coop() {
+        return kalamar_protocol::coop::build_rules(
+            m.seats.len(),
+            &m.rules.mode,
+            m.rules.stage.as_deref(),
+            m.rules.difficulty.map(i64::from),
+        );
+    }
     let pairs: Vec<(&str, Team)> = m.seats.iter().map(|s| (s.member_name.as_str(), s.team)).collect();
     let watchers: Vec<&str> = m.spectators.iter().map(|s| s.member_name.as_str()).collect();
     let mut r = build_rules_seated(&pairs, &watchers, &m.rules.mode);
@@ -1269,6 +1332,12 @@ fn spec_of(m: &LiveMatch) -> MatchSpec {
         stage: m.rules.stage.clone(),
         rated: m.rules.rated,
         loadout: m.rules.loadout.clone(),
+        format: if m.rules.is_coop() {
+            decision::Format::Coop
+        } else {
+            decision::Format::Versus
+        },
+        difficulty: m.rules.difficulty.map(i64::from),
         seats: m
             .seats
             .iter()
@@ -1331,7 +1400,7 @@ pub fn result(core: &mut Core, mid: &str, user: &str, body: Value) -> ApiResult<
     m.state = MState::Running;
     m.updated_at = now;
     let spec = spec_of(m);
-    if let Classified::Result(_) = decision::classify(m.seats[i].report.as_ref().unwrap_or(&Value::Null), &spec, i) {
+    if decision::is_valid_result(m.seats[i].report.as_ref().unwrap_or(&Value::Null), &spec, i) {
         m.first_result_at.get_or_insert(now);
     }
     let snapshot = m.clone();
@@ -1392,7 +1461,9 @@ pub fn maybe_decide(core: &mut Core, mid: &str) -> ApiResult<()> {
     // `leave` is a forfeit, is decided `grace_s` after the departure even when the other player never reports (its
     // game ended with the match: nothing else can come; its launcher may be gone). With more players the
     // others' games may play on and record the match: they are waited for as before.
+    // 1.1.16: never in a cooperative match: the game of the player who stayed plays on and records the match.
     let left_over = policy.leave != Leave::Void
+        && !m.rules.is_coop()
         && m.seats.len() == 2
         && m.seats.iter().any(|s| {
             s.report.as_ref().is_some_and(decision::left_in_play)
@@ -1464,11 +1535,14 @@ pub fn referee_decide(core: &mut Core, mid: &str, counted: bool, winner: Option<
     let mut d = decision::decide(&policy, &spec).unwrap_or_else(|| decision::decide_no_show(&policy, &spec));
     d.decision = "admin";
     d.counted = counted;
+    // 1.1.16: a cooperative match has no winner, whatever the referee names.
+    let winner = winner.filter(|_| !m.rules.is_coop());
     d.winner = if counted { winner } else { None };
     d.rated = counted && rated && spec.rated && d.winner.is_some();
     d.unrated_reason = None;
     if !counted {
         d.record = None;
+        d.coop = None;
     }
     finish(core, mid, d)
 }
@@ -1547,6 +1621,9 @@ fn stats_check_json(m: &LiveMatch, d: &Decision) -> Value {
             let mut v = json!({"field": g.field, "values": g.values});
             if let Some(t) = g.team {
                 v["team"] = json!(t.as_str());
+            }
+            if let Some(w) = g.wave {
+                v["wave"] = json!(w);
             }
             if let Some(i) = g.seat {
                 v["user_id"] = json!(uid(i));
@@ -1658,8 +1735,26 @@ fn finish(core: &mut Core, mid: &str, d: Decision) -> ApiResult<()> {
             .collect();
         outcome["forfeit"] = json!({"reason": f.reason, "team": f.team.as_str(), "players": players});
     }
+    // 1.1.16: the accepted record of a cooperative match: whether the team cleared it, the waves and the difficulty
+    // level, each player's counters (by account, as in `record`). `record` stays null: it is the record of a match of
+    // two teams.
+    if let Some(r) = d.coop.as_ref().filter(|_| d.counted) {
+        let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
+        if let Some(players) = v.get_mut("players").and_then(Value::as_array_mut) {
+            for p in players {
+                let uid = m
+                    .seats
+                    .iter()
+                    .find(|s| p["name"] == json!(s.member_name))
+                    .and_then(|s| s.user_id.clone());
+                p["user_id"] = json!(uid);
+            }
+        }
+        v["cleared"] = json!(r.cleared());
+        outcome["coop"] = v;
+    }
     // 1.1.8: the counters of the reports that agree on the outcome (informative), and whose report is the record.
-    if d.counted && d.record.is_some() {
+    if d.counted && (d.record.is_some() || d.coop.is_some()) {
         outcome["stats_check"] = stats_check_json(&m, &d);
         if d.stats.flagged {
             // The log names the fields and seats, not the players.
@@ -1670,6 +1765,7 @@ fn finish(core: &mut Core, mid: &str, d: Decision) -> ApiResult<()> {
                 .map(|g| match (g.team, g.seat) {
                     (Some(t), _) => format!("{}.{}", t.as_str(), g.field),
                     (_, Some(i)) => format!("seat{i}.{}", g.field),
+                    _ if g.wave.is_some() => format!("wave{}.{}", g.wave.unwrap_or(0), g.field),
                     _ => g.field.to_string(),
                 })
                 .collect();
@@ -1695,7 +1791,22 @@ fn finish(core: &mut Core, mid: &str, d: Decision) -> ApiResult<()> {
             .record
             .as_ref()
             .and_then(|r| r.player(&s.member_name))
-            .map(|p| serde_json::to_string(p).unwrap_or_default());
+            .map(|p| serde_json::to_string(p).unwrap_or_default())
+            // 1.1.16: a cooperative match: the player's counters, with the team's outcome (`result` stays `none`: a
+            // cleared match is not a win over anyone).
+            .or_else(|| {
+                let r = d.coop.as_ref().filter(|_| d.counted)?;
+                let mut v = serde_json::to_value(r.player(&s.member_name)?).ok()?;
+                // The member name is the seat's own column, which an erased account loses.
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("name");
+                }
+                v["format"] = json!(kalamar_protocol::coop::FORMAT);
+                v["cleared"] = json!(r.cleared());
+                v["waves_reached"] = json!(r.shared.waves_reached);
+                v["difficulty"] = json!(r.shared.difficulty);
+                Some(v.to_string())
+            });
         let delta = rating_changes
             .iter()
             .find(|c| c["user_id"] == json!(s.user_id))

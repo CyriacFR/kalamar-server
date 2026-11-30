@@ -84,6 +84,7 @@ feature_disabled`.
 | `population` (1.1.4) | public counts of players online, in a match and searching, without identities ([api.md](api.md#population)); undeclared, its endpoint answers `404 not_found` | core |
 | `draft` (1.1.6) | a server-run draft of stages and modes (bans, picks, draws, by captain, vote or anyone) before a match is ready ([draft.md](draft.md)) | core; `rooms`, `queues` or `series` to be useful |
 | `spectators` (1.1.7) | places in the stands of a match: who may watch, the list of watchable matches, spectators' reports as witnesses ([spectators.md](spectators.md)) | core; `rooms`, `queues` or `series` to be useful |
+| `coop` (1.1.16) | cooperative matches: one team of 2 to 4 against the game, no winner, never rated, from cooperative rooms or queues ([api.md](api.md#cooperative-matches-1116)) | core; `rooms` or `queues` |
 
 A server with only private rooms, a server with only a 1v1 ranked ladder, and a server with everything are all
 conformant, each at its level ([writing-your-own-server.md](writing-your-own-server.md)). Nothing in this
@@ -184,7 +185,7 @@ discovery document.
   extending are in [extending.md](extending.md)). The API's paths carry the major version
   (`/v1/...`). A server lists the versions it speaks in `protocol.versions` of the discovery document and of `GET
   /v1/meta` (for example `["1.0", "1.1"]`).
-- A **revision** (`1.1.15`) names a state of these documents within a minor version. It is never negotiated: a
+- A **revision** (`1.1.16`) names a state of these documents within a minor version. It is never negotiated: a
   revision only adds optional members, open enum values and capabilities, which each side discovers from the other's
   declarations ([section 8](#8-changes)). "1.1.N:" in these pages marks what revision N added.
 - **Minor** versions only add: new endpoints, new optional request fields, new response fields, new enum values,
@@ -249,6 +250,7 @@ specifies what it added.
 
 | Revision | Added |
 |---|---|
+| 1.1.16 | Area `coop`: cooperative matches, one team of 2 to 4 against the game, for rooms and queues; the capability `launcher.coop`, a rules string without teams, the cooperative record and its decision without a winner ([api.md](api.md#cooperative-matches-1116)). |
 | 1.1.15 | A server that plays one game version: the `build` token `game/<X.Y.Z>`, meta `game.version`, the refusals naming `game_version:<version>` ([api.md](api.md#one-game-version-1115)). |
 | 1.1.14 | Each player's rating, tier and leaderboard position in the participant view of a match (`participants[].rating`, [api.md](api.md#participant-ratings-1114)). |
 | 1.1.13 | Relays that announce their load, error `503 relay_capacity`, the relay's refusal reasons shown to the player ([relay.md](relay.md#43-relays-that-announce-their-load-1113)). |

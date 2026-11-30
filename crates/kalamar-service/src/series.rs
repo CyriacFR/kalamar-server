@@ -232,6 +232,8 @@ fn next_game(core: &mut Core, id: &str) -> ApiResult<()> {
         .unwrap_or_else(|| random_index(seats.len()));
     let host_user = seats[host].user_id.clone();
     let rules = MatchRules {
+        format: None,
+        difficulty: None,
         teams: [s.sides[0].len(), s.sides[1].len()],
         mode: s.mode.clone(),
         stage: None,

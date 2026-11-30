@@ -122,6 +122,10 @@ pub struct Room {
     /// 1.1.7: places opened in the stands (0 to 2) and who may take them.
     pub spectators: usize,
     pub spectators_who: String,
+    /// 1.1.16: a cooperative room (`options.format: "coop"`): one team, `teams` is `[most players, 0]`.
+    pub coop: bool,
+    /// 1.1.16: the difficulty level chosen in a cooperative room's form.
+    pub difficulty: Option<u32>,
     pub members: Vec<RoomMember>,
     pub kicked: HashSet<String>,
     pub match_id: Option<String>,
@@ -200,6 +204,20 @@ pub struct MatchRules {
     /// 1.1.7: the match's places in the stands (`spectators.md`); absent when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spectators: Option<StandsRule>,
+    /// 1.1.16: `coop` for a cooperative match (one team against the game: `teams` is `[n, 0]`, every participant is in
+    /// team alpha, no winner, never rated); absent for a match of two teams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// 1.1.16: the difficulty level of a cooperative match, when the server sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<u32>,
+}
+
+impl MatchRules {
+    /// 1.1.16: a cooperative match.
+    pub fn is_coop(&self) -> bool {
+        self.format.as_deref() == Some(kalamar_protocol::coop::FORMAT)
+    }
 }
 
 /// 1.1.7: the places in the stands of one match, as the origin opened them (`rules.spectators`).

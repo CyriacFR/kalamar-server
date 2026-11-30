@@ -55,6 +55,66 @@ A version that added no migration: stop, put the previous binaries back, start. 
 database migrated by a newer version is refused by an older program, with the schema number it found and its own.
 Stop the service and restore the backup of step 1 (what happened since is lost), or keep the newer version.
 
+## New in 1.1.16: cooperative matches, if you configure them
+
+**Nothing changes by itself.** A configuration written for an earlier version is read as before and the server
+answers as before: no new member in what launchers receive, the same rooms, queues and results. There is no
+migration: a cooperative match is stored in the tables every match uses, and the older binary still opens the
+database (it shows such a match as one without a winner).
+
+A cooperative match is one team of 2 to 4 players against the game, with no opposing team and no winner. To offer
+it:
+
+1. **Install and start the 1.1.16 binary first** (sections 2 to 4). An older binary refuses the new keys (it reports
+   an unknown field, and so does its `check-config`).
+2. Add a cooperative queue, cooperative rooms, or both, with the game's mode id for it (the id your players'
+   launchers list; `deploy/kalamar.example.toml` has both examples, commented):
+
+   ```toml
+   [[queues]]
+   id = "crew"
+   name = { en = "Crew" }
+   format = "coop"               # one team against the game
+   players = [2, 4]              # fewest and most players of a match
+   shrink_after_s = 60           # a match with fewer than the most waits this long for more players
+   # difficulty = 100            # the level sent to the game; unset: the game's own
+   pool = [{ mode = "<mode id>" }]
+   result_policy = "standard"
+
+   [rooms.coop]
+   modes = ["<mode id>"]
+   players = [2, 4]
+   # difficulties = [50, 100, 150]   # levels a room owner may choose; empty: the game's own
+   ```
+
+3. `check-config`, then `admin reload` (or a restart). `GET /v1/meta` then lists `coop` in `features`.
+
+What to know:
+
+- **Only launchers that can play it are seated.** A launcher declares that it runs cooperative matches; one that does
+  not (every launcher written before this revision) sees the queue with an unmet requirement and cannot search it, is
+  refused a cooperative room it tries to join with a code (`incompatible_game`, shown as what its launcher lacks), and
+  is never offered one to create. It is not penalized, and your other queues and rooms are unchanged for it.
+- **No rating, no ladder, no draft, no stands, no loadout, no series.** `check-config` refuses each of them on a
+  cooperative queue and says why; an activity cannot name a cooperative mode, and a mode id is cooperative or not for
+  the whole file, never both.
+- **Results**: the reports must agree on the outcome (cleared or failed), the waves and the stage, under the queue's
+  or the rooms' result policy; a counted match has no winner and no win or loss in a player's history. When a
+  player's game vanishes, the record of those who stayed still counts; when the host's does, the match is void. A
+  player who leaves a **queue** match by itself gets the offense `left`, as in any queue
+  ([leaving.md](protocol/leaving.md#6-cooperative-matches-1116)).
+- **Difficulty**: a level from 1 to 1000 that the server passes on. That bound is the server's only: the game decides
+  which levels exist, and on one it does not have the host's game stops before the match starts
+  (`rules-not-applied`) and the match is void. Configure only levels your players' game offers.
+- **Stages**: a stage you name (a pool entry's `stage`, `[rooms.coop] stages`) is checked against what each player's
+  launcher declares, like any match's. A launcher that does not list the cooperative stages plays only the matches
+  whose stage is left to the game: leave the stage out unless you know your players' launchers list them.
+- **Not verified with the real game**: the reference server's cooperative matches were run against the simulated
+  game of the test kit only.
+
+To stop offering it, remove the queue and the `[rooms.coop]` section and reload: searches in the removed queue end,
+and a cooperative room that is open can no longer start. To go back to an older binary, remove them first.
+
 ## New in 1.1.15: one game version, if you ask for it
 
 **Nothing changes by itself.** Without a `[game]` section the service never looks at a player's game version, as
